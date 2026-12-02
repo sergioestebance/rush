@@ -2394,7 +2394,6 @@ fn system_prompt_is_word_for_word_stable() {
         system_prompt(&[
             TASKS_PROMPT,
             SCRATCH_PROMPT,
-            crate::decisions::DECISIONS_PROMPT,
             SHELL_PROMPT,
             crate::agents::AGENTS_NOTE,
             "  this session's own prompt\n",

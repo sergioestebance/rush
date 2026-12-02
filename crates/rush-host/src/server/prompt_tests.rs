@@ -98,7 +98,8 @@ fn started_with(kind: &'static str, cfg: Config) -> (StartOptions, Host) {
 }
 
 /// Every harness gets rush's guidance: the task list, scratch folder,
-/// decisions cards, shell boxes and views. One whose own program isn't
+/// shell boxes and views, and never an order to end replies on a
+/// decisions block: agents ended nearly every reply with one, needed or not. One whose own program isn't
 /// Claude Code is told how rush draws replies too, as Claude Code's own
 /// prompt tells it.
 #[test]
@@ -109,11 +110,13 @@ fn every_harness_is_told_rushs_guidance() {
         for (what, part) in [
             ("task list", TASKS_PROMPT),
             ("scratch", SCRATCH_PROMPT),
-            ("decisions", crate::decisions::DECISIONS_PROMPT),
             ("shell boxes", SHELL_PROMPT),
             ("views", crate::views::VIEWS_PROMPT),
         ] {
             assert!(o.prompt.contains(part), "{kind}: no {what}");
+        }
+        for asks in ["My picks", "decisions block"] {
+            assert!(!o.prompt.contains(asks), "{kind}: told to end on {asks}");
         }
         assert_eq!(
             o.prompt.contains(FORMAT_PROMPT),

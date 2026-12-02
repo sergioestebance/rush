@@ -1173,7 +1173,7 @@ const CARE_PHASES: &str = "Phase 1, now, is read-only: survey (df -h, du, git st
 - each group's total, and a grand total of the space it frees;
 - what you'd leave, and why;
 - the same plan as $TMPDIR/cleanup-plan.tsv, one line per path: path, bytes, conservative (yes or no) and why, tab separated; it's the one file you write in phase 1. rush learns from it: a folder directly in ~/Library/Caches or ~/.cache marked yes becomes one of its rules, and its Clean up offers it from then on without an agent, so give each such line a why that says what makes it again;
-- then a decisions block with one decision: (a) delete all of it; (b) only some, the user names which; (c) none.
+- then, as the last lines, this block, which rush shows as a card: a line \"Decisions:\", a line \"1. **Clean up:** what deleting frees. (a) delete all of it; (b) only some, the user names which; (c) none.\" and a line \"My picks: 1a.\" (or the letter you'd pick).
 Phase 2 starts only once the user answers. Delete exactly what they approved, nothing new: write the removals as one script, $TMPDIR/cleanup.sh, one line per approved path (rm -rf for a folder or file, git -C <repo> worktree remove for a worktree), then pnpm store prune if the plan has it, and run it once, so the user sees and approves one command. Run df -h before and after. Look at each path again first: one that changed since the plan (touched since, or now in use) stays out of the script, and you say so. With (c), delete nothing and say what you'd have freed.
 ";
 

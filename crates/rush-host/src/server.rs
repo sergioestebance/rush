@@ -1803,16 +1803,17 @@ impl Host {
         } else {
             ""
         };
-        // What rush draws (the task list, decisions cards, views) only
-        // helps when someone watches it in rush: a headless run is read by
-        // the program that asked for it.
+        // What rush draws (the task list, views) only helps when someone
+        // watches it in rush: a headless run is read by the program that
+        // asked for it. No agent is told to end on a decisions block: told
+        // so, agents ended nearly every reply with one, needed or not; a
+        // block one writes on its own still shows as a card.
         let views_off = rush_state::Store::load().config.views_off;
-        let (tasks, decisions, views, shell) = if c.headless {
-            ("", "", "", "")
+        let (tasks, views, shell) = if c.headless {
+            ("", "", "")
         } else {
             (
                 TASKS_PROMPT,
-                crate::decisions::DECISIONS_PROMPT,
                 if views_off {
                     ""
                 } else {
@@ -1835,7 +1836,6 @@ impl Host {
         o.prompt = system_prompt(&[
             tasks,
             scratch,
-            decisions,
             shell,
             format,
             &told,
@@ -1851,7 +1851,6 @@ impl Host {
         let mut parts: Vec<(String, &str)> = vec![
             ("rush's task list".into(), tasks),
             ("rush's scratch folder".into(), scratch),
-            ("rush's decisions".into(), decisions),
             ("rush's shell boxes".into(), shell),
             ("rush's formatting".into(), format),
             ("rush's views".into(), views),

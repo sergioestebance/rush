@@ -1,27 +1,16 @@
-//! An agent that needs you to decide something ends its turn with a
-//! decisions block (read by rush_convo::decisions). The host shows it as a
-//! card (Info.decisions) and your answers go back as the next message
+//! An agent that ends its turn with a decisions block (read by
+//! rush_convo::decisions) has it shown as a card; no agent is told to write
+//! one, as agents told so ended nearly every reply with one. The card is
+//! Info.decisions and your answers go back as the next message
 //! (decision_answer). It's read at every turn's end.
 //!
-//! Ported from internal/host/decisions.go:36-50 (decisionsPrompt; not
-//! decisionsMost: a card takes every decision), 377-463 (DecisionsOf, DecisionAnswer, DismissAsleep,
+//! Ported from internal/host/decisions.go (not decisionsPrompt, dropped;
+//! not decisionsMost: a card takes every decision), 377-463 (DecisionsOf, DecisionAnswer, DismissAsleep,
 //! NeedsDecisions).
 
 use std::collections::HashMap;
 
 use rush_core::event::{Ask, Choice, Question};
-
-/// Tells the agent how to ask for decisions so rush can draw them as a
-/// card: kept short, as every session carries it.
-pub const DECISIONS_PROMPT: &str = "When you need the user to decide something, end your reply with a decisions block, which rush shows as a card:
-Decisions:
-1. **Topic:** What's at stake and why it's theirs to decide, in a sentence or two they can follow without the rest of your reply. (a) option: what it does, and what it costs; (b) option: ….
-   (a) option:
-   ```
-   what they'd get with it: a mockup of the screen, the code, the output, the message
-   ```
-My picks: 1a 2b.
-The user reads the card, not your reply: each decision says on its own what the problem is, what each option would change and what it costs; never a bare \"should I?\" that leans on the text above it. One numbered item per decision, a yes/no as (a) yes; (b) no. The topic is the card's title: a few plain words. When the options differ in what the user would see or get, give each one a preview like (a)'s, so they pick by looking, not by imagining it; the card shows it beside the option. Answers come back as `1a. Topic: option` or `2: their words`.";
 
 /// n in base 36, as Go's strconv.FormatInt(n, 36).
 fn base36(mut n: i128) -> String {
@@ -173,19 +162,5 @@ mod tests {
         assert_eq!(base36(35), "z");
         assert_eq!(base36(36), "10");
         assert_eq!(base36(1_700_000_000_000_000_000), "cwyvpelgpse8");
-    }
-
-    // decisions_test.go:473: the prompt's own example is a block rush
-    // reads, its preview on (a).
-    #[test]
-    fn prompt_example_reads() {
-        let (_, ds, _) = rush_convo::decisions::decisions_in(DECISIONS_PROMPT);
-        assert!(
-            ds.len() == 1
-                && ds[0].options.len() == 2
-                && ds[0].options[0].preview.starts_with("what they'd get")
-                && ds[0].options[1].preview.is_empty(),
-            "{ds:?}"
-        );
     }
 }
