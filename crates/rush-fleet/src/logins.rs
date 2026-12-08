@@ -223,6 +223,34 @@ pub fn next_login(logins: &[LoginView], stopped: bool, now: Ms) -> Option<LoginV
     (best.quota.used("") < 100.0).then(|| (*best).clone())
 }
 
+/// How long after a switch rush waits before switching on its own again:
+/// the readings of both logins need time to catch up (switchGap).
+pub const SWITCH_GAP: Ms = 10 * 60_000;
+/// How long it waits before moving early, while the one in use still has
+/// room (earlyGap).
+pub const EARLY_GAP: Ms = 60 * 60_000;
+
+/// The login new sessions move to on their own, for a rush that switches
+/// with no screen (serve's, when a gateway hands out the logins): the
+/// accounts screen's rule (autoSwitch) with no session known to be
+/// stopped. Not within SWITCH_GAP of the last switch, nor when waits (the
+/// default profile waits at a limit); next_login's pick, but while the
+/// one in use still has room, not within EARLY_GAP of the last switch nor
+/// off a borrowed login you picked.
+pub fn auto_next(logins: &[LoginView], switched_at: Ms, waits: bool, now: Ms) -> Option<LoginView> {
+    if waits || logins.len() < 2 || now - switched_at < SWITCH_GAP {
+        return None;
+    }
+    let to = next_login(logins, false, now)?;
+    let cur = logins.iter().find(|l| l.current)?;
+    let fresh = now - cur.quota.fetched_at < 3 * usage::EVERY.as_millis() as Ms;
+    let room = fresh && cur.quota.room("", usage::LEAD, now);
+    if room && (now - switched_at < EARLY_GAP || cur.login.borrowed) {
+        return None;
+    }
+    Some(to)
+}
+
 /// How fast q must be spent, in percent an hour, not to lose any of the
 /// room left in its longest window by the time it resets.
 pub fn urgency(q: &Quota, now: Ms) -> f64 {
