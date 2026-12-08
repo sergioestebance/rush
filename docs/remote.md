@@ -286,6 +286,103 @@ server in front of those hosts. This is the simpler plan that replaced
   a short notice when an agent asks for approval, asks a question, or fails. The
   notice says which agent, never what it asked.
 
+## Logins (a gateway that hands logins out across machines)
+
+`rush serve` has a login API for a gateway (ACME's, say) that keeps a set
+of Claude Code logins and Codex accounts and hands them out to several
+machines. Every route is under the bearer token; a request that came in
+with the browser's cookie gets a 403, and so does one forwarded by a hub
+(`/m/<peer>/api/logins…`). Bodies and answers are JSON, camelCase.
+
+A login as listed (`L`):
+
+```json
+{"provider": "claude", "id": "<account uuid>", "address": "me@acme.example",
+ "plan": "Max", "inUse": true, "signedOut": false,
+ "usage": {"usedPercent": 42, "resetsAt": 1767225600000}, "version": 1767225600000}
+```
+
+- Claude: `id` is the account's uuid (`logins[].id`), `version` the sign-in's
+  `claudeAiOauth.expiresAt`. Codex: `id` is the account id (`signIns[].id`:
+  `tokens.account_id`, or `apikey-<8 hex>`), `version` auth.json's
+  `last_refresh` as unix ms (0 when absent).
+- `plan` is the sign-in's plan, capitalised; `""` when unknown.
+- `usage` is the fuller of the 5-hour and weekly windows of the last reading
+  rush keeps (`usage.json`, `quotas.json`), with that window's reset; `null`
+  when none is known.
+- `inUse`: the login new sessions of its provider run on, on this machine.
+- `signedOut`: no sign-in with a refresh token, one Anthropic or OpenAI
+  refused (revoked) this run, or the last reading said it isn't signed in.
+
+A login's sign-in is read where it's freshest: for Claude, `~/.claude`
+when it's signed in as the login, else the login's home folder once it has
+one (`home.rs`: the home is the source of truth once it took the sign-in),
+else the vault; for Codex, `CODEX_HOME`'s auth.json while it's the account
+in use, else the vault.
+
+- `GET /api/logins` → `{"logins": [L…], "canAdd": {"claude": true, "codex": bool}}`;
+  `codex` is true only when a `codex` program is found as rush finds it.
+- `GET /api/logins/{provider}/{id}/credentials` →
+  `{"version": ms, "credentials": {…}, "entry": {…}}`: the secret as stored
+  (Claude's whole credentials JSON, Codex's whole auth.json) and the config
+  entry (`Login` / `SignIn`). 404 when unknown.
+- `PUT /api/logins/{provider}/{id}/credentials` with the same object → kept
+  only when `version` is newer than the one held, or the login is new, or
+  the one held is signed out: the config entry is upserted and the vault
+  written, and the live copy too (Claude: the folder holding it, under the
+  vault's lock and Claude Code's `.oauth_refresh.lock`, the folder's MCP
+  logins kept; Codex: `CODEX_HOME`'s auth.json when it's the account in use).
+  Answers `{"kept": bool, "version": <held after>}`; the same PUT twice
+  answers `kept: false`. 400 for an unknown provider, an id that isn't
+  `A-Z a-z 0-9 - _ . @ +` (200 at most), credentials with no refresh token
+  (or for Codex another account's, or no API key either), a `version` that
+  isn't the credentials' own, or an entry whose id isn't the path's.
+- `DELETE /api/logins/{provider}/{id}` → 204, also when it's gone already:
+  the config entry, the vault's copy and (Claude) its home go. When it was
+  the login in use, new sessions move to another of the provider first.
+- `POST /api/logins/{provider}/{id}/use` → 204: new sessions run on it, as
+  the accounts screen's switch makes them; running ones follow as rush
+  already moves them. 404 unknown, 409 when it can't be switched to.
+- `POST /api/logins/{provider}/{id}/renew` → `{"version": ms}`: refreshed
+  now, whatever rush's own checks say, under the vault's lock (and Claude
+  Code's refresh lock on the folder holding it); the folder and the vault
+  get the new one. 409 `{"error": "revoked"}` when the refresh token was
+  refused (the login reads `signedOut` after), 409 `not signed in`, 502 for
+  any other failure.
+- Adding a Claude login, Claude Code's manual-code flow:
+  `POST /api/logins/claude/start` → `{"flow": id, "url": …}`, the page to
+  sign in on (PKCE, S256); then `POST /api/logins/claude/finish` with
+  `{"flow": id, "code": "<code>#<state>"}` (a bare code too) → `{"login": L}`.
+  The code is exchanged at Claude Code's token endpoint, the account read
+  from Anthropic's profile, and the sign-in kept as the accounts screen
+  keeps one (a folder of its own, then the vault, then `logins`). A refused
+  code is a 400 with a short reason, never a token; an unknown or expired
+  flow a 404.
+- Adding a Codex account: `POST /api/logins/codex/start` →
+  `{"flow": id, "url": …, "code": …}` from `codex login --device-auth` run
+  in a scratch `CODEX_HOME` that keeps its sign-in in a file; 409
+  `codex is not installed on this machine` without codex. Then
+  `GET /api/logins/flows/{flow}` → `{"state": "waiting"|"done"|"failed",
+  "login": L, "error": …}`; once codex ends well its auth.json goes into the
+  vault and `signIns` as the accounts screen's add puts it.
+- A flow lasts 15 minutes; then it's gone, and a codex still waiting is
+  killed.
+
+`rush serve --logins-from-gateway` (or `RUSH_LOGINS_FROM_GATEWAY=1` in any
+rush's environment) is for such a machine. Rush never renews a sign-in on
+its own there: no usage reading, switch or keep-fresh does, only the renew
+route, which the gateway calls while it holds its lock across machines (two
+machines refreshing one sign-in each revoke the other's). Serve reads every
+login's usage every 5 minutes and moves new sessions to another login by
+the accounts screen's rule (at 95% or a limit, at most once in 10 minutes,
+the default profile's `atLimit`/`switchOnLimit` honoured), whether or not
+any rush leads. A Claude session on a stored login's home, and a Codex
+session on a stored ChatGPT account, start without
+`CLAUDE_CODE_OAUTH_TOKEN`/`ANTHROPIC_AUTH_TOKEN` and
+`OPENAI_API_KEY`/`CODEX_API_KEY`, so a token serve was started with can't
+sign them in as someone else; with no stored login they're left as they are.
+Without the flag serve behaves as before.
+
 ## Safety boundaries
 
 - The page shell is public; everything under `/api` and `/m` needs the token.
