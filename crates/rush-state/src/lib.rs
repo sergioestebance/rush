@@ -23,8 +23,10 @@ pub mod health;
 pub mod instances;
 pub mod json;
 pub mod lastview;
+pub mod nudged;
 pub mod profiles;
 pub mod ranversion;
+pub mod scratch;
 pub mod settingsfile;
 pub mod setup;
 pub mod store;
@@ -33,7 +35,7 @@ pub mod took;
 pub mod vault;
 pub mod writebehind;
 
-pub use config::{Config, Dispatch, Emeritus, Folder, Login, Rest, SignIn, Start};
+pub use config::{Config, Disk, Dispatch, Emeritus, Folder, Login, Rest, SignIn, Start};
 pub use costcache::CostCache;
 pub use dir::{
     cache_dir, cache_path, dir, expand_home, key, set_thread_cache_dir, set_thread_dir,
@@ -41,6 +43,11 @@ pub use dir::{
 };
 pub use envconfig::{env_bool, env_name};
 pub use profiles::{LOGINS_KIND, Pick, Profile, Room, Seat, ids};
+pub use scratch::{
+    MountFacts, VOLUME_MOUNT, VOLUME_NAME, make_scratch_root, mount_facts, old_scratch_root,
+    pick_scratch_root, ready_volume_root, scratch_root, scratch_root_of, scratch_roots,
+    set_thread_system_tmp, set_thread_volume, system_tmp, volume_mount, volume_ready, volume_root,
+};
 pub use store::{
     Overlay, Store, config_on_disk, keep_before, set_on_save, write_bytes, write_json,
 };

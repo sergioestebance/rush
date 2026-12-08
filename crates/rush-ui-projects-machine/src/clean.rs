@@ -12,8 +12,8 @@
 //! Rust-only too: caches that rebuild themselves, measured off the UI once
 //! the sheet is open (rush_fleet::survey), so rush offers them itself
 //! rather than starting an agent to find them. The folders cleanup rules
-//! name (rush_fleet::cache_rules: built in, and learned from cleanup
-//! agents' plans), ticked when the rule says so (some only once untouched
+//! name (rush_fleet::cache_rules: built in, and yours in the disk
+//! engine's rules: proposals you accepted, rules you made here), ticked when the rule says so (some only once untouched
 //! for a while); the build caches of each worktree nobody works in that
 //! isn't going whole (rush_fleet::caches_in: its top, apps/*/node_modules),
 //! ticked once the worktree, outside node_modules, sat untouched for
@@ -25,7 +25,11 @@
 //! subagents' worktrees in .claude/worktrees are ticked by the same rule
 //! as rush's own (ticks_itself); the rest that would lose nothing, made by
 //! hand or another tool, stay for you to tick, and the title says how many
-//! and how much (more_safe).
+//! and how much (more_safe). And: the build caches of sessions between
+//! turns, or stopped and not done (between_sessions), in their worktrees
+//! and at the tops of their $TMPDIRs (cargo's target folders by their
+//! CACHEDIR.TAG), ticked unless another process works there: a build
+//! puts them back, and an open session's are where most of the disk goes.
 
 use rush_core::text::Line;
 use rush_core::time::Ms;
@@ -84,12 +88,17 @@ pub struct CleanItem {
     /// Something big rush never touches, for you to decide on: never
     /// ticked (Rust-only).
     pub never: Option<rush_fleet::FoundCache>,
+    /// Big and untouched for a month, and no rule names it: r makes it
+    /// one, and then it's ticked (Rust-only).
+    pub untouched: Option<rush_fleet::Untouched>,
 }
 
 impl CleanItem {
     fn group(&self) -> &'static str {
         if self.never.is_some() {
             "Yours to decide: rush never touches these"
+        } else if self.untouched.is_some() {
+            "Big and untouched for a month: no rule names these yet"
         } else if self
             .cache
             .as_ref()
@@ -120,7 +129,7 @@ impl CleanItem {
         if let Some(l) = &self.left {
             return self.busy.is_empty() && l.safe();
         }
-        if self.never.is_some() {
+        if self.never.is_some() || self.untouched.is_some() {
             return false;
         }
         if let Some(c) = &self.cache {
@@ -173,6 +182,56 @@ pub struct CleanSheet {
     pub cur: usize,
     /// The caches are still being measured.
     pub measuring: bool,
+    /// Where the disk goes, once the home folder's map is in (kept for
+    /// rush_fleet::MAP_FOR, walked afresh after), with the disk's free and
+    /// total bytes then.
+    pub map: Option<(rush_fleet::HomeMap, u64, u64)>,
+}
+
+/// What's big and untouched, as Clean up lists it: never ticked until r
+/// makes it a rule.
+pub fn untouched_items(u: Vec<rush_fleet::Untouched>) -> Vec<CleanItem> {
+    u.into_iter()
+        .map(|u| CleanItem {
+            untouched: Some(u),
+            ..CleanItem::default()
+        })
+        .collect()
+}
+
+/// The item a rule just made turns into: its folder as a cache the rule
+/// names, ticked (it's untouched for as long as the rule waits).
+pub fn ruled_item(u: &rush_fleet::Untouched, why: &str, now: Ms) -> CleanItem {
+    let mut it = CleanItem {
+        cache: Some(CacheFound {
+            found: rush_fleet::FoundCache {
+                path: u.path.clone(),
+                why: why.to_string(),
+                size: u.size,
+                newest: u.newest,
+                ok: true,
+                note: format!(
+                    "a rule you made · untouched for {}",
+                    untouched_for(now - u.newest)
+                ),
+                ..rush_fleet::FoundCache::default()
+            },
+            wt: String::new(),
+            session: String::new(),
+        }),
+        stale: true,
+        ..CleanItem::default()
+    };
+    it.on = it.safe();
+    it
+}
+
+/// Why a rule made of u lets it go, in a few words.
+fn rule_why(u: &rush_fleet::Untouched) -> String {
+    match u.kind.as_str() {
+        "" => "a folder you said may go once untouched for a month".into(),
+        k => format!("{k} you said may go once untouched for a month"),
+    }
 }
 
 /// The caches as Clean up lists them: ticked when the rules say so, those
@@ -217,23 +276,78 @@ pub fn never_items(never: Vec<rush_fleet::FoundCache>) -> Vec<CleanItem> {
 const NEVER_SHOWN: i64 = 1 << 30;
 const NEVER_MAX: usize = 8;
 
-/// The worktrees a survey reads the facts of (all but main checkouts), and
-/// those whose build caches it measures: nobody works in them, git could
-/// look, and they aren't ones rush removes whole.
-pub fn survey_paths(m: &Model) -> (Vec<String>, Vec<String>) {
+/// The sessions whose build caches go while they're open (Rust-only):
+/// between turns, or stopped, and not done (a done one's $TMPDIR goes
+/// whole). Each with its worktree, when it's a linked one no session in a
+/// turn shares, and its $TMPDIRs that no session in a turn has too.
+pub fn between_sessions(m: &Model) -> Vec<rush_fleet::Between> {
     let d = data(m);
+    let busy: Vec<&str> = agents(m)
+        .filter(|g| g.in_turn())
+        .map(|g| g.a.key.as_str())
+        .collect();
+    let busy_temps: Vec<&str> = busy
+        .iter()
+        .filter_map(|k| d.temp.get(*k))
+        .flat_map(|t| t.dirs.iter().map(|x| x.path.as_str()))
+        .collect();
+    agents(m)
+        .filter(|g| !g.in_turn() && m.group_of.get(&g.a.key).map(String::as_str) != Some(FINISHED))
+        .map(|g| {
+            let n = one_line(&g.a.display_name);
+            let wt = d
+                .wts
+                .iter()
+                .find(|w| {
+                    w.path != w.repo
+                        && w.agents.contains(&g.a.key)
+                        && !w.agents.iter().any(|k| busy.contains(&k.as_str()))
+                        && w.err.is_empty()
+                })
+                .map(|w| w.path.clone())
+                .unwrap_or_default();
+            let temps = d
+                .temp
+                .get(&g.a.key)
+                .map(|t| {
+                    t.dirs
+                        .iter()
+                        .map(|x| x.path.clone())
+                        .filter(|p| !busy_temps.contains(&p.as_str()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            rush_fleet::Between {
+                key: g.a.key.clone(),
+                name: if n.is_empty() { "a session".into() } else { n },
+                pid: g.a.pid,
+                wt,
+                temps,
+            }
+        })
+        .filter(|b| !b.wt.is_empty() || !b.temps.is_empty())
+        .collect()
+}
+
+/// The worktrees a survey reads the facts of (all but main checkouts),
+/// those whose build caches it measures (nobody works in them, or only a
+/// session between turns does; git could look, and they aren't ones rush
+/// removes whole), and the sessions between turns.
+pub fn survey_paths(m: &Model) -> (Vec<String>, Vec<String>, Vec<rush_fleet::Between>) {
+    let d = data(m);
+    let between = between_sessions(m);
     let wts: Vec<&Worktree> = d.wts.iter().filter(|w| w.path != w.repo).collect();
     let free = wts
         .iter()
         .filter(|w| {
             !(ticks_itself(w) && w.verdict().can_go())
-                && running(m, &w.agents).is_none()
                 && w.err.is_empty()
-                && w.in_use.is_empty()
+                && (running(m, &w.agents).is_none() && w.in_use.is_empty()
+                    || between.iter().any(|b| b.wt == w.path))
         })
         .map(|w| w.path.clone())
         .collect();
-    (wts.iter().map(|w| w.path.clone()).collect(), free)
+    (wts.iter().map(|w| w.path.clone()).collect(), free, between)
 }
 
 /// Everything a survey measures, and the biggest of what rush never
@@ -241,11 +355,12 @@ pub fn survey_paths(m: &Model) -> (Vec<String>, Vec<String>) {
 pub fn survey_all(
     wts: &[String],
     free: &[String],
+    between: &[rush_fleet::Between],
     now: Ms,
 ) -> (rush_fleet::Survey, Vec<rush_fleet::FoundCache>) {
     let home = std::env::var("HOME").unwrap_or_default();
     (
-        rush_fleet::survey(&rush_fleet::cache_rules(), wts, free, now),
+        rush_fleet::survey(&rush_fleet::cache_rules(), wts, free, between, now),
         rush_fleet::never_touch_big(&home, NEVER_SHOWN, NEVER_MAX),
     )
 }
@@ -266,7 +381,8 @@ fn triage_items(
     }
 }
 
-/// Learns from cleanup agents' plans (rush_fleet::learn), then measures
+/// Proposes what cleanup agents' plans teach (rush_fleet::learn: each
+/// plan once, a proposal in Settings › Disk, never a rule), then measures
 /// the caches and the worktrees' facts for the Clean up sheet that's open
 /// (rush_fleet::survey), and adds them when that's done; closes it, saying
 /// so, when there's nothing at all. What rush never touches is measured
@@ -275,18 +391,25 @@ fn measure_into_sheet(
     m: &mut Model,
     wts: Vec<String>,
     free_wts: Vec<String>,
-    plans: Vec<std::path::PathBuf>,
+    between: Vec<rush_fleet::Between>,
+    plans: Vec<(String, std::path::PathBuf)>,
 ) {
     let now = m.now;
     m.later(
         move || {
             let learned: usize = plans
                 .iter()
-                .filter_map(|p| std::fs::read_to_string(p).ok())
-                .filter_map(|t| rush_fleet::learn(&t).ok())
+                .filter_map(|(from, p)| Some((from, std::fs::read_to_string(p).ok()?)))
+                .filter_map(|(from, t)| rush_fleet::learn(from, &t).ok())
                 .map(|n| n.len())
                 .sum();
-            let s = rush_fleet::survey(&rush_fleet::cache_rules(), &wts, &free_wts, now);
+            let s = rush_fleet::survey(
+                &rush_fleet::cache_rules(),
+                &wts,
+                &free_wts,
+                &between,
+                now,
+            );
             (s, learned)
         },
         |m, (survey, learned)| {
@@ -307,10 +430,38 @@ fn measure_into_sheet(
                     Out::Draw
                 },
             );
+            // Where the disk goes, and what's big and untouched no rule
+            // names: the kept map, or home walked afresh when it's old.
+            let now = m.now;
+            m.later(
+                move || {
+                    let map = rush_fleet::home_map(&rush_fleet::cache_rules(), now);
+                    let d = rush_sys::sysinfo::read_disk();
+                    (map, d.free, d.total)
+                },
+                |m, (map, free, total)| {
+                    if let Some(s) = m.sheet_as::<CleanSheet>() {
+                        let at = s
+                            .items
+                            .iter()
+                            .position(|it| it.never.is_some())
+                            .unwrap_or(s.items.len());
+                        let rows = untouched_items(map.untouched.clone());
+                        let (n, was) = (rows.len(), s.items.len());
+                        s.items.splice(at..at, rows);
+                        // The cursor stays on the row it was on.
+                        if was > 0 && s.cur >= at {
+                            s.cur += n;
+                        }
+                        s.map = Some((map, free, total));
+                    }
+                    Out::Draw
+                },
+            );
             if learned > 0 {
                 m.news(
                     &format!(
-                        "rush learned {learned} cache{} from a cleanup agent's plan · Clean up offers {} from now on",
+                        "a cleanup agent's plan proposes {learned} cache rule{} · Settings › Disk runs {} once you accept",
                         plural(learned),
                         if learned == 1 { "it" } else { "them" }
                     ),
@@ -452,9 +603,11 @@ pub fn open_clean_sheet(m: &mut Model) {
             ..CleanItem::default()
         });
     }
-    // The worktrees whose build caches are offered: nobody works in them,
-    // git could look, and they aren't going whole; never a main checkout.
-    let free_wts: Vec<String> = items
+    // The worktrees whose build caches are offered: nobody works in them
+    // (or only a session between turns does), git could look, and they
+    // aren't going whole; never a main checkout.
+    let between = between_sessions(m);
+    let mut free_wts: Vec<String> = items
         .iter()
         .filter_map(|it| it.wt.as_ref().map(|w| (it, w)))
         .filter(|(it, w)| {
@@ -466,6 +619,14 @@ pub fn open_clean_sheet(m: &mut Model) {
         })
         .map(|(_, w)| w.path.clone())
         .collect();
+    for b in &between {
+        let whole = items
+            .iter()
+            .any(|it| it.on && it.wt.as_ref().is_some_and(|w| w.path == b.wt));
+        if !b.wt.is_empty() && !whole && !free_wts.contains(&b.wt) {
+            free_wts.push(b.wt.clone());
+        }
+    }
     let wts: Vec<String> = data(m)
         .wts
         .iter()
@@ -483,20 +644,25 @@ pub fn open_clean_sheet(m: &mut Model) {
         items,
         cur: 0,
         measuring,
+        map: None,
     }));
     if measuring {
         // Cleanup agents' plans, done or waiting on you: what they mark
-        // conservative is learned before the rules are read.
-        let plans: Vec<std::path::PathBuf> = m
+        // conservative is proposed, each plan once, before the rules are
+        // read.
+        let plans: Vec<(String, std::path::PathBuf)> = m
             .agents
             .iter()
             .filter(|a| a.rush && a.started_by == super::care::CARE_PLUGIN && !a.job.id.is_empty())
             .map(|a| {
-                std::path::Path::new(&rush_fleet::temp_dir(&a.job.id))
-                    .join(super::care::CARE_PLAN_FILE)
+                (
+                    format!("{}/{}", a.job.id, super::care::CARE_PLAN_FILE),
+                    std::path::Path::new(&rush_fleet::temp_dir(&a.job.id))
+                        .join(super::care::CARE_PLAN_FILE),
+                )
             })
             .collect();
-        measure_into_sheet(m, wts, free_wts, plans);
+        measure_into_sheet(m, wts, free_wts, between, plans);
     }
 }
 
@@ -526,7 +692,7 @@ impl CleanSheet {
             match &it.wt {
                 None => size += data(m).tmp.stale,
                 Some(w) => {
-                    size += w.size;
+                    size += w.frees();
                     if !w.safe() {
                         losing += 1;
                     }
@@ -543,7 +709,7 @@ impl CleanSheet {
             .iter()
             .filter(|it| !it.on && it.loses_nothing())
             .fold((0, 0), |(n, s), it| {
-                (n + 1, s + it.wt.as_ref().map_or(0, |w| w.size))
+                (n + 1, s + it.wt.as_ref().map_or(0, |w| w.frees()))
             })
     }
 
@@ -600,6 +766,28 @@ impl CleanSheet {
                 w,
             );
         }
+        if let Some(u) = &it.untouched {
+            let what = match u.kind.as_str() {
+                "" => "big".to_string(),
+                k => k.to_string(),
+            };
+            let path = rush_draw::truncate(&tildify(&u.path), 43, "…").into_owned();
+            return fit(
+                ln([
+                    sp("○ ", FAINT),
+                    sp(pad_to(&path, 44), TEXT),
+                    sp(format!("{:>7}  ", disk(u.size)), FAINT),
+                    sp(
+                        format!(
+                            "{what} · untouched for {} · r makes it a rule, then it's ticked",
+                            untouched_for(m.now - u.newest)
+                        ),
+                        YELLOW,
+                    ),
+                ]),
+                w,
+            );
+        }
         if let Some(f) = &it.never {
             let path = rush_draw::truncate(&tildify(&f.path), 43, "…").into_owned();
             return fit(
@@ -631,7 +819,13 @@ impl CleanSheet {
             }
             let why = ln([sp(words, col)]);
             let (path, size) = if matches!(c.found.how, How::Run(_)) {
-                (c.found.path.clone(), "?".to_string())
+                // What docker or colima says it could give back: at most.
+                let size = if c.found.size > 0 {
+                    format!("~{}", disk(c.found.size))
+                } else {
+                    "?".to_string()
+                };
+                (c.found.path.clone(), size)
             } else {
                 (
                     rush_draw::truncate(&tildify(&c.found.path), 43, "…").into_owned(),
@@ -728,7 +922,7 @@ impl CleanSheet {
                     bx,
                     sp(pad_to(&name, 28), TEXT),
                     sp(pad_to(&repo, 16), DIM),
-                    sp(format!("{:>7}  ", disk(wt.size)), FAINT),
+                    sp(format!("{:>7}  ", disk(wt.frees())), FAINT),
                 ]),
                 why,
             ),
@@ -789,6 +983,46 @@ impl CleanSheet {
     }
 }
 
+/// Where the disk goes, in two lines for Clean up's top: the disk's free
+/// space and what's ticked and found; then the biggest places (the home
+/// folder's tops and the worktrees together), biggest first, at most five,
+/// and how long ago home was walked.
+pub fn where_words(
+    map: &rush_fleet::HomeMap,
+    free: u64,
+    total: u64,
+    worktrees: i64,
+    ticked: i64,
+    now: Ms,
+) -> (String, String) {
+    let found: i64 = map.untouched.iter().map(|u| u.size).sum();
+    let mut first = format!(
+        "disk {} free of {} · Clean up frees {} ticked",
+        disk(free as i64),
+        disk(total as i64),
+        disk(ticked)
+    );
+    if found > 0 {
+        first += &format!(" · {} more big and untouched, below", disk(found));
+    }
+    let mut places: Vec<(String, i64)> = map
+        .tops
+        .iter()
+        .map(|(n, s)| (format!("~/{n}"), *s))
+        .collect();
+    if worktrees > 0 {
+        places.push(("worktrees".into(), worktrees));
+    }
+    places.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    let mut second: Vec<String> = places
+        .iter()
+        .take(5)
+        .map(|(n, s)| format!("{n} {}", disk(*s)))
+        .collect();
+    second.push(format!("walked {} ago", untouched_for(now - map.at)));
+    (first, format!("where: {}", second.join(" · ")))
+}
+
 /// How long something has sat, as Clean up says it: "3 days", "5h", "20m".
 pub fn untouched_for(ms: rush_core::time::Ms) -> String {
     let (m, h, d) = (ms / 60_000, ms / 3_600_000, ms / 86_400_000);
@@ -833,7 +1067,28 @@ impl Sheet for CleanSheet {
             );
         }
         let mut out = vec![sheet_title("Clean up", &about, w), Line::new()];
-        let (from, to) = window(self.items.len(), self.cur, 1.max(h.saturating_sub(10)));
+        let mut chrome = 10;
+        if let Some((map, free, total)) = &self.map {
+            let wts: i64 = self
+                .items
+                .iter()
+                .filter_map(|it| it.wt.as_ref())
+                .map(|w| w.size)
+                .sum();
+            let (a, b) = where_words(map, *free, *total, wts, size, m.now);
+            out.push(fit(ln([plain("  "), sp(a, TEXT)]), w));
+            out.push(fit(ln([plain("  "), sp(b, DIM)]), w));
+            out.push(Line::new());
+            chrome += 3;
+        } else if !data(m).frozen {
+            out.push(ln([
+                plain("  "),
+                sp("measuring where the disk goes…", FAINT),
+            ]));
+            out.push(Line::new());
+            chrome += 2;
+        }
+        let (from, to) = window(self.items.len(), self.cur, 1.max(h.saturating_sub(chrome)));
         let edge = sp("┃", BLUE);
         let mut group = "";
         for i in from..to {
@@ -862,6 +1117,12 @@ impl Sheet for CleanSheet {
                 sp(" measuring caches that rebuild themselves…", DIM),
             ]));
         }
+        // r only when there's something big and untouched to make a rule of.
+        let mut keys = vec![("↑↓", "move"), ("space", "tick"), ("a", "all safe / none")];
+        if self.items.iter().any(|it| it.untouched.is_some()) {
+            keys.push(("r", "make a rule"));
+        }
+        keys.extend([("enter", "remove ticked"), ("esc", "close")]);
         out.extend([
             Line::new(),
             ln([sp(
@@ -869,16 +1130,7 @@ impl Sheet for CleanSheet {
                 DIM,
             )]),
             Line::new(),
-            keys_fit(
-                w,
-                &[
-                    ("↑↓", "move"),
-                    ("space", "tick"),
-                    ("a", "all safe / none"),
-                    ("enter", "remove ticked"),
-                    ("esc", "close"),
-                ],
-            ),
+            keys_fit(w, &keys),
         ]);
         out
     }
@@ -890,10 +1142,47 @@ impl Sheet for CleanSheet {
             "up" | "k" | "shift+tab" => self.cur = round_move(self.cur, -1, n),
             "down" | "j" | "tab" => self.cur = round_move(self.cur, 1, n),
             "space" | " " | "x" => {
+                if self
+                    .items
+                    .get(self.cur)
+                    .is_some_and(|it| it.untouched.is_some())
+                {
+                    m.flash("no rule names it yet · r makes it one, and then it's ticked");
+                    return Out::Draw;
+                }
                 if let Some(it) = self.items.get_mut(self.cur)
                     && it.busy.is_empty()
+                    && it.never.is_none()
                 {
                     it.on = !it.on;
+                }
+            }
+            "r" => {
+                let Some(u) = self.items.get(self.cur).and_then(|it| it.untouched.clone()) else {
+                    return Out::Idle;
+                };
+                let why = rule_why(&u);
+                match rush_fleet::make_rule(&u.path, &why, rush_fleet::UNTOUCHED) {
+                    Ok(_) => {
+                        // It joins the caches the rules name, after the last.
+                        self.items.remove(self.cur);
+                        let at = self
+                            .items
+                            .iter()
+                            .rposition(|i| {
+                                i.cache
+                                    .as_ref()
+                                    .is_some_and(|c| !matches!(c.found.how, How::Run(_)))
+                            })
+                            .map_or(0, |i| i + 1);
+                        self.items.insert(at, ruled_item(&u, &why, m.now));
+                        self.cur = at;
+                        m.flash(&format!(
+                            "rule made: {} goes once untouched for a month · ticked",
+                            tildify(&u.path)
+                        ));
+                    }
+                    Err(e) => m.flash(&e),
                 }
             }
             "a" => {
@@ -921,7 +1210,7 @@ pub fn nudge_clean(m: &mut Model) {
     for w in &d.wts {
         if w.verdict().can_go() && running(m, &w.agents).is_none() {
             n += 1;
-            size += w.size;
+            size += w.frees();
         }
     }
     size += d.tmp.stale;
@@ -956,6 +1245,7 @@ mod tests {
                 ..rush_fleet::FoundCache::default()
             },
             wt: wt.into(),
+            session: String::new(),
         }
     }
 
@@ -1041,8 +1331,68 @@ mod tests {
             items,
             cur: 0,
             measuring: false,
+            map: None,
         };
         assert_eq!(s.more_safe(), (2, 18));
+    }
+
+    // The top of Clean up: the disk, what's ticked and found; then the
+    // biggest places, worktrees among them, and when home was walked.
+    #[test]
+    fn says_where_the_disk_goes() {
+        const G: i64 = 1 << 30;
+        let map = rush_fleet::HomeMap {
+            at: NOW - 2 * 3_600_000,
+            tops: vec![
+                (".colima".into(), 42 * G),
+                (".langwatch".into(), 12 * G),
+                (".codex".into(), 10 * G),
+                (".cache".into(), 9 * G),
+                (".cursor".into(), 3 * G),
+                (".npm".into(), G),
+            ],
+            untouched: vec![rush_fleet::Untouched {
+                path: "/Users/me/.zed/old-logs".into(),
+                size: 4 * G,
+                newest: NOW - 90 * 86_400_000,
+                kind: "logs".into(),
+            }],
+        };
+        let (a, b) = where_words(&map, (58 * G) as u64, (460 * G) as u64, 35 * G, 31 * G, NOW);
+        assert_eq!(
+            a,
+            "disk 58.0G free of 460.0G · Clean up frees 31.0G ticked · 4.0G more big and untouched, below"
+        );
+        assert_eq!(
+            b,
+            "where: ~/.colima 42.0G · worktrees 35.0G · ~/.langwatch 12.0G · ~/.codex 10.0G · ~/.cache 9.0G · walked 2h ago"
+        );
+    }
+
+    // A row r makes a rule of becomes a cache the rule names, ticked.
+    #[test]
+    fn a_rule_made_ticks_its_row() {
+        let u = rush_fleet::Untouched {
+            path: "/Users/me/.zed/old-logs".into(),
+            size: 4 << 30,
+            newest: NOW - 90 * 86_400_000,
+            kind: "logs".into(),
+        };
+        let rows = untouched_items(vec![u.clone()]);
+        assert!(!rows[0].on && !rows[0].safe(), "listed, never ticked");
+        assert_eq!(
+            rows[0].group(),
+            "Big and untouched for a month: no rule names these yet"
+        );
+        let it = ruled_item(&u, &rule_why(&u), NOW);
+        assert!(it.on, "ticked once ruled");
+        assert_eq!(it.group(), "Caches that rebuild themselves");
+        let c = it.cache.unwrap();
+        assert_eq!(
+            c.found.why,
+            "logs you said may go once untouched for a month"
+        );
+        assert_eq!(c.found.note, "a rule you made · untouched for 90 days");
     }
 
     // What rush never touches is listed, never ticked, and can't be.

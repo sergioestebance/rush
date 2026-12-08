@@ -220,6 +220,18 @@ pub trait HistoryTailBeforeReader {
     -> Result<(Vec<Event>, bool)>;
 }
 
+/// Reads a session's history one window at a time, for paging it back
+/// newest first without reading from the start: the events of the whole
+/// lines within bytes [from, end) of the transcript, each line's with the
+/// byte its line starts at, oldest first. from is 0 or the offset a
+/// former read named (one these reads only ever hand back at a line
+/// start, or the first whole line after it); end is a transcript length,
+/// so what's appended later doesn't move a page. A line that decodes to
+/// nothing is left out. Rust-only.
+pub trait HistoryWindow {
+    fn history_window(&self, s: &Session, from: u64, end: u64) -> Result<Vec<(u64, Vec<Event>)>>;
+}
+
 /// Reads an account's limits. p is the profile to read them through, for
 /// agents whose sign-in lives in the profile.
 pub trait QuotaSource {
@@ -263,6 +275,15 @@ pub trait Accounts {
     fn sign_in(&self, p: &Profile) -> Result<(Cmd, SignInDone)>;
     /// Drops the credential rush keeps for a.
     fn forget(&self, a: &Account) -> Result<()>;
+    /// Refreshes the credential rush keeps for a once it has gone unused
+    /// long enough that it might lapse: true when it did. A kept sign-in
+    /// is otherwise only refreshed once it's switched to, by which time
+    /// its refresh token may have expired. It must leave a alone while any
+    /// of profiles is signed in as it, or can't say who it's signed in as:
+    /// refreshing rush's copy would revoke the one in use. Rust-only.
+    fn keep_fresh(&self, _profiles: &[Profile], _a: &Account) -> Result<bool> {
+        Ok(false)
+    }
 }
 
 /// An agent whose profile says which account it's signed in as: the
@@ -494,6 +515,11 @@ pub trait Made {
 /// any subscription: the variable its own programs read the key from.
 pub trait Keyed {
     fn key_env(&self) -> String;
+    /// What the key is called where you keep it: "API key", or GLM's
+    /// "Coding Plan key", whose key pays from a plan.
+    fn key_name(&self) -> String {
+        "API key".into()
+    }
 }
 
 /// A rider that runs its provider on the plan its harness is signed in to,

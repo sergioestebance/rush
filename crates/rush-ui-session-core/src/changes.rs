@@ -32,10 +32,11 @@
 //! hunks are coloured as code (changes.go:571-606, render.go:4115
 //! diffText).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use rush_convo::Session;
 use rush_convo::render::Places;
@@ -76,27 +77,52 @@ pub fn prime(m: &mut Model, key: Ver, cwd: &str, c: Arc<Vec<FileChange>>) {
     if memo_ver(v) != key || v.sess.info.cwd != cwd {
         return;
     }
-    m.kept::<Trees>().memo = Some((key, c));
+    let t = m.kept::<Trees>();
+    t.memo = Some((key, c));
+    t.memo_cost = None;
 }
 
 /// The open session's edits, worked out again only when a step changed,
-/// its own or a subagent's (Changes' memo).
+/// its own or a subagent's (Changes' memo). A long session's take a
+/// while to work out, and its subagents at work change a step several
+/// times a second: those are worked out again at most once each HOLD
+/// (or ten times what they took), the last kept between (Rust-only; a
+/// 870-turn session with three subagents streaming spent ~300 ms of
+/// every frame here).
 pub fn of_open(m: &mut Model) -> Arc<Vec<FileChange>> {
     let Some(v) = m.session.as_ref() else {
         return Arc::default();
     };
     let at = memo_ver(v);
-    if let Some((k, c)) = &m.kept::<Trees>().memo
-        && *k == at
-    {
-        return c.clone();
+    if let Some(c) = held(m.kept::<Trees>(), at) {
+        return c;
     }
     let Some(v) = m.session.as_ref() else {
         return Arc::default();
     };
+    let began = Instant::now();
     let c = Arc::new(changes_with(&v.sess, &v.o.kids));
-    m.kept::<Trees>().memo = Some((at, c.clone()));
+    let t = m.kept::<Trees>();
+    t.memo = Some((at, c.clone()));
+    t.memo_cost = Some((Instant::now(), began.elapsed()));
     c
+}
+
+/// Edits that take this long to work out are kept a while as they change.
+const SLOW: Duration = Duration::from_millis(10);
+/// The least while slow edits are kept.
+const HOLD: Duration = Duration::from_secs(1);
+
+/// The memo's edits for version at: the same version, or the same
+/// session's when they were slow to work out and were worked out moments
+/// ago.
+fn held(t: &Trees, at: Ver) -> Option<Arc<Vec<FileChange>>> {
+    let (k, c) = t.memo.as_ref()?;
+    if *k == at {
+        return Some(c.clone());
+    }
+    let (made, took) = t.memo_cost?;
+    (k.0 == at.0 && took >= SLOW && made.elapsed() < HOLD.max(took * 10)).then(|| c.clone())
 }
 
 /// The open session's changes split in two: the files in the project,
@@ -175,9 +201,9 @@ pub fn project_count_of(m: &Model, s: &Session) -> ((i64, i64), usize) {
     // frame's header reads them first). Worked out again each time, a
     // long session's took most of a frame, several times a frame.
     match m.session.as_ref().filter(|v| std::ptr::eq(&v.sess, s)) {
-        Some(v) => match m.kept.peek::<Trees>().and_then(|t| t.memo.as_ref()) {
-            Some((k, c)) if *k == memo_ver(v) => count(c.iter().filter(mine)),
-            _ => count(changes_with(s, &v.o.kids).iter().filter(mine)),
+        Some(v) => match m.kept.peek::<Trees>().and_then(|t| held(t, memo_ver(v))) {
+            Some(c) => count(c.iter().filter(mine)),
+            None => count(changes_with(s, &v.o.kids).iter().filter(mine)),
         },
         None => count(changes(s).iter().filter(mine)),
     }
@@ -224,6 +250,24 @@ pub fn own_changes(m: &mut Model, key: &str) -> (Vec<FileChange>, Vec<FileChange
             && (read.contains(&fc.path)
                 || rush_ui_projects_machine::memory::in_memory_dir(&fc.path))
     })
+}
+
+/// The lines own_changes' memory side adds and deletes, counted where
+/// they lie: the Memory tab says it each frame, and copying out every
+/// file's patches to count them took a long session's frame (Rust-only).
+pub fn memory_stat(m: &mut Model, key: &str) -> (i64, i64) {
+    let own = project_changes(m).1;
+    if own.is_empty() || !super::views::views(m, key).contains(&"memory") {
+        return (0, 0);
+    }
+    let read: HashSet<String> = super::memory::memory_known(m, key)
+        .map(|r| r.files.into_iter().map(|f| f.path).collect())
+        .unwrap_or_default();
+    own.iter()
+        .filter(|fc| {
+            read.contains(&fc.path) || rush_ui_projects_machine::memory::in_memory_dir(&fc.path)
+        })
+        .fold((0, 0), |(a, d), f| (a + f.add, d + f.del))
 }
 
 /// A +a −d pair, each side only when it's something (addDel).
@@ -283,6 +327,9 @@ pub struct Trees {
     /// The open session's edits, and the session and step version they're
     /// of.
     pub memo: Option<(Ver, Arc<Vec<FileChange>>)>,
+    /// When memo was worked out and how long that took; none when a
+    /// worker worked it out.
+    memo_cost: Option<(Instant, Duration)>,
     /// memo's edits split by project_changes, with the root it split them
     /// by: those in the project and the rest.
     split: Option<(Changed, String, Changed, Changed)>,
@@ -713,12 +760,119 @@ pub fn turns_right(mut counts: Line, turns: &[u32], capw: usize) -> Line {
         }
         b.push_str(&format!("#{n}"));
         if b.len() > room {
-            return Line::new();
+            // Not Go's, which says nothing then: the first and the last,
+            // or the counts alone.
+            let (Some(first), Some(last)) = (turns.first(), turns.last()) else {
+                return counts;
+            };
+            b = format!("#{first} … #{last}");
+            if turns.len() < 3 || b.chars().count() > room {
+                return counts;
+            }
+            break;
         }
     }
     counts.spans.push(plain("   "));
     counts.spans.push(dim(b));
     counts
+}
+
+/// A session's list is flat, in the order its files were first touched,
+/// up to this many files; past it they go under their folders, and what
+/// only shell commands wrote under one row after them. Not Go's, which
+/// lists every file whatever their number.
+pub const FLAT: usize = 30;
+
+/// The row the files only shell commands wrote are under, in a long list.
+pub const MORE: &str = "more:shell";
+
+/// Whether r is a row of Changes that opens and closes: a file, a
+/// folder of them, or the shell's row.
+pub fn opens(r: &str) -> bool {
+    r.starts_with("chg:") || r.starts_with("tree:") || r.starts_with("dir:") || r == MORE
+}
+
+/// Only shell commands made it: its lines aren't known (shellOnly's test).
+fn by_shell_only(fc: &FileChange) -> bool {
+    fc.add + fc.del == 0 && !fc.new && !fc.shell.is_empty()
+}
+
+/// One row of the session's list, before it's drawn.
+enum Entry<'a> {
+    /// A folder and what the files in it come to.
+    Dir {
+        key: String,
+        name: String,
+        files: usize,
+        add: i64,
+        del: i64,
+        open: bool,
+        depth: usize,
+    },
+    /// The files only shell commands wrote; alone when nothing else is
+    /// listed.
+    More { n: usize, open: bool, alone: bool },
+    File {
+        fc: &'a FileChange,
+        name: String,
+        depth: usize,
+    },
+}
+
+/// files as rows: each by its path up to FLAT of them, else under its
+/// folder, the folders by name and shut unless opened (tag tells the
+/// edited files' folders from the shell's) or holding the picked file.
+fn folders<'a>(
+    files: &[&'a FileChange],
+    places: &Places,
+    tag: &str,
+    depth: usize,
+    open: &HashMap<String, bool>,
+    sel: &str,
+    out: &mut Vec<Entry<'a>>,
+) {
+    if files.len() <= FLAT {
+        out.extend(files.iter().map(|&fc| Entry::File {
+            fc,
+            name: places.rel(&fc.path),
+            depth,
+        }));
+        return;
+    }
+    let picked = sel.strip_prefix("chg:").unwrap_or("");
+    let mut dirs: BTreeMap<String, Vec<(&'a FileChange, String)>> = BTreeMap::new();
+    for &fc in files {
+        let rel = places.rel(&fc.path);
+        let (dir, name) = match rel.rsplit_once('/') {
+            Some((d, n)) => (format!("{d}/"), n.to_string()),
+            None => ("./".to_string(), rel.clone()),
+        };
+        dirs.entry(dir).or_default().push((fc, name));
+    }
+    for (dir, fs) in dirs {
+        let key = format!("dir:{tag}:{dir}");
+        let is_open = open.get(&key).copied().unwrap_or(false)
+            || !picked.is_empty() && fs.iter().any(|(f, _)| f.path == picked);
+        let (add, del) = fs
+            .iter()
+            .fold((0, 0), |(a, d), (f, _)| (a + f.add, d + f.del));
+        out.push(Entry::Dir {
+            key,
+            name: dir,
+            files: fs.len(),
+            add,
+            del,
+            open: is_open,
+            depth,
+        });
+        if is_open {
+            out.extend(fs.into_iter().map(|(fc, name)| Entry::File {
+                fc,
+                name,
+                depth: depth + 1,
+            }));
+        }
+    }
 }
 
 /// The folders the session says its paths from: its host's folder and
@@ -811,23 +965,33 @@ pub fn lines(m: &mut Model, key: &str, w: usize) -> Vec<(Line, String)> {
         ));
     };
     let (adds, dels) = change_stat(&chg);
+    // A long list says its edits first, and what only shell commands
+    // wrote under one row after them.
+    let big = chg.len() > FLAT;
+    let (edited, shelled): (Vec<&FileChange>, Vec<&FileChange>) = if big {
+        chg.iter().partition(|fc| !by_shell_only(fc))
+    } else {
+        (chg.iter().collect(), Vec::new())
+    };
     let mut meta = "nothing edited yet".to_string();
-    if !chg.is_empty() {
-        let seen = chg
+    if !chg.is_empty() && edited.is_empty() {
+        meta = "no edits of its own".to_string();
+    } else if !chg.is_empty() {
+        let seen = edited
             .iter()
             .filter(|f| marks.get(&f.path).copied().unwrap_or(false))
             .count();
         let mut shell = String::new();
         let n = shell_only(&chg);
-        if n > 0 {
+        if n > 0 && !big {
             shell = format!(" · {n} by shell, their lines not counted");
         }
         meta = format!(
             "{} · +{adds} −{dels}{shell}{}",
-            plural(chg.len(), "file"),
+            plural(edited.len(), "file"),
             rush_convo::render::key_word(&format!(
                 " · {seen} of {} reviewed · alt+r marks one",
-                chg.len()
+                edited.len()
             ))
         );
     }
@@ -839,7 +1003,77 @@ pub fn lines(m: &mut Model, key: &str, w: usize) -> Vec<(Line, String)> {
     }
     rule(&mut out, "This session", &meta);
     let bw = w.saturating_sub(16);
-    for fc in chg.iter() {
+    let mut plan: Vec<Entry> = Vec::new();
+    folders(&edited, &places, "e", 0, &open, &sel, &mut plan);
+    if !shelled.is_empty() {
+        let picked = sel.strip_prefix("chg:").unwrap_or("");
+        let is_open = open.get(MORE).copied().unwrap_or(false)
+            || !picked.is_empty() && shelled.iter().any(|f| f.path == picked);
+        plan.push(Entry::More {
+            n: shelled.len(),
+            open: is_open,
+            alone: edited.is_empty(),
+        });
+        if is_open {
+            folders(&shelled, &places, "s", 1, &open, &sel, &mut plan);
+        }
+    }
+    for e in &plan {
+        let (fc, name, depth) = match e {
+            Entry::Dir {
+                key,
+                name,
+                files,
+                add: a,
+                del: d,
+                open,
+                depth,
+            } => {
+                let mut right = line([dim(plural(*files, "file"))]);
+                if a + d > 0 {
+                    right.spans.extend([
+                        dim(" · "),
+                        sp(format!("+{a}"), GREEN),
+                        plain(" "),
+                        sp(format!("−{d}"), RED),
+                    ]);
+                }
+                add(
+                    &mut out,
+                    key,
+                    line([
+                        plain(format!("  {}", "  ".repeat(*depth))),
+                        faint(if *open { "▾" } else { "▸" }),
+                        plain(" "),
+                        sp(name.clone(), SUB),
+                    ]),
+                    right,
+                );
+                continue;
+            }
+            Entry::More { n, open, alone } => {
+                let what = match (*alone, *n) {
+                    (true, 1) => "1 file by shell, its lines not counted".to_string(),
+                    (true, n) => format!("{n} files by shell, their lines not counted"),
+                    (false, 1) => "1 more by shell, its lines not counted".to_string(),
+                    (false, n) => format!("{n} more by shell, their lines not counted"),
+                };
+                add(
+                    &mut out,
+                    MORE,
+                    line([
+                        plain("  "),
+                        faint(if *open { "▾" } else { "▸" }),
+                        plain(" "),
+                        dim(what),
+                    ]),
+                    Line::new(),
+                );
+                continue;
+            }
+            Entry::File { fc, name, depth } => (*fc, name, *depth),
+        };
+        let indent = "  ".repeat(depth);
         let r = format!("chg:{}", fc.path);
         let is_open = open.get(&r).copied().unwrap_or(false);
         let arrow = faint(if is_open { "▾" } else { "▸" });
@@ -865,21 +1099,22 @@ pub fn lines(m: &mut Model, key: &str, w: usize) -> Vec<(Line, String)> {
         }
         let marked = marks.get(&fc.path).copied().unwrap_or(false);
         let (mark, name) = if marked {
-            (sp("✓ ", GREEN), dim(places.rel(&fc.path)))
+            (sp("✓ ", GREEN), dim(name.clone()))
         } else {
-            (plain("  "), text(places.rel(&fc.path)))
+            (plain("  "), text(name.clone()))
         };
         let name = file_link(&places, &fc.path, name);
         add(
             &mut out,
             &r,
-            line([plain("  "), arrow, plain(" "), mark, name]),
+            line([plain(format!("  {indent}")), arrow, plain(" "), mark, name]),
             turns_right(counts, &fc.turns, w),
         );
         if !is_open {
             continue;
         }
-        let pad = "       ";
+        let pad = format!("       {indent}");
+        let pad = pad.as_str();
         // Each hunk under a row naming the turn that made it; enter on it goes
         // to that step in the conversation.
         let hunk = |out: &mut Vec<(Line, String)>, from: &str, what: &str| {

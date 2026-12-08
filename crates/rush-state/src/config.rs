@@ -60,6 +60,14 @@ pub struct Config {
         skip_serializing_if = "is_zero_i64"
     )]
     pub cleanup_dire_gb: i64,
+    /// The disk engine's switch (Rust-only): Settings › Disk's "Clean on
+    /// its own when disk is low". Off until turned on.
+    #[serde(
+        rename = "disk",
+        deserialize_with = "lenient",
+        skip_serializing_if = "is_default"
+    )]
+    pub disk: Disk,
     /// Hides the conversation overview rail; narrow panes hide it automatically.
     #[serde(
         rename = "hideMinimap",
@@ -292,6 +300,15 @@ pub struct Config {
         skip_serializing_if = "BTreeMap::is_empty"
     )]
     pub harnesses: BTreeMap<String, Vec<String>>,
+    /// Models moved to another tier than their name puts them in, by model
+    /// id: "glm-5.3": "top". Settings › Config's t moves one (Rust-only;
+    /// docs/native-agents.md).
+    #[serde(
+        rename = "modelTiers",
+        deserialize_with = "lenient",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub model_tiers: BTreeMap<String, String>,
     /// Set once an older config's profiles were fitted to built-in ones.
     #[serde(
         rename = "builtinProfiles",
@@ -510,6 +527,23 @@ pub struct Config {
         skip_serializing_if = "is_false"
     )]
     pub trim_running_tmp: bool,
+    /// Keeps rush's scratch (its tmp, repos' .claude/worktrees, build
+    /// targets) out of Spotlight and Time Machine (rush-fleet's
+    /// disk::quiet). Unset is on. Rust-only.
+    #[serde(
+        rename = "quietScratch",
+        deserialize_with = "lenient",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub quiet_scratch: Option<bool>,
+    /// The same for the checkouts themselves; off unless opted in.
+    /// Rust-only.
+    #[serde(
+        rename = "quietProjects",
+        deserialize_with = "lenient",
+        skip_serializing_if = "is_false"
+    )]
+    pub quiet_projects: bool,
     /// Picks the lines of a failed CI job that say why with linetag's
     /// hand-weighted net instead of keywords (rush watch, rush pr
     /// follow). Rush-only; off by default.
@@ -587,6 +621,23 @@ pub struct Config {
         skip_serializing_if = "is_false"
     )]
     pub hold_asked_output: bool,
+    /// Shell boxes and `!` commands run in a terminal of their own (a
+    /// pseudo-terminal), so sudo and the like can ask for a password.
+    /// Rust-only.
+    #[serde(
+        rename = "shellTerminal",
+        deserialize_with = "lenient",
+        skip_serializing_if = "is_false"
+    )]
+    pub shell_terminal: bool,
+    /// A password such a command asks for is typed in its box, masked.
+    /// Rust-only.
+    #[serde(
+        rename = "shellPasswords",
+        deserialize_with = "lenient",
+        skip_serializing_if = "is_false"
+    )]
+    pub shell_passwords: bool,
     /// The key that opens or closes a picked conversation row: "enter",
     /// "space", or empty for either.
     #[serde(
@@ -618,8 +669,8 @@ pub struct Config {
     )]
     pub advisor: bool,
     /// How the Session's conversation is shown, for every session until
-    /// it's changed: "" or "normal", "chat", "code", "catch-up", "trail",
-    /// "live".
+    /// it's changed: "" or "normal", "chat", "code", "orchestrator"; one
+    /// it no longer has ("catch-up", "trail", "live") reads as normal.
     #[serde(
         rename = "convoView",
         deserialize_with = "lenient",
@@ -678,6 +729,29 @@ pub struct Rest {
         skip_serializing_if = "is_default"
     )]
     pub spawned_after_seconds: i64,
+}
+
+/// The disk engine's switch (rush-fleet's disk module), Rust-only.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Disk {
+    /// Clean on its own when disk is low: the engine runs every 15
+    /// minutes under 50 GB free, every 3 under 20 GB. Off by default.
+    #[serde(
+        rename = "auto",
+        deserialize_with = "lenient",
+        skip_serializing_if = "is_false"
+    )]
+    pub auto: bool,
+    /// The clean plugins' own auto-clean and git-clean's worktree idle
+    /// days were taken in, once: auto turned on if either plugin had it,
+    /// the days made the worktree rule's.
+    #[serde(
+        rename = "pluginsTakenIn",
+        deserialize_with = "lenient",
+        skip_serializing_if = "is_false"
+    )]
+    pub plugins_taken_in: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -1391,6 +1465,12 @@ impl Config {
         self.dispatch.move_harness_starts();
     }
 
+    /// Whether rush's scratch is kept out of Spotlight and Time Machine:
+    /// see quiet_scratch.
+    pub fn quiets_scratch(&self) -> bool {
+        self.quiet_scratch.unwrap_or(true)
+    }
+
     /// Whether a drag copies as it ends: see copy_on_select.
     pub fn copies_on_select(&self) -> bool {
         self.copy_on_select.unwrap_or(true)
@@ -1693,6 +1773,32 @@ fn key_in_own(id: &str, k: &str) -> bool {
 mod tests {
     use super::*;
 
+    // The disk engine's switch: off and unsaid until set, kept under
+    // "disk" as "auto", and read back as written.
+    #[test]
+    fn disk_switch_in_config() {
+        for (json, auto, taken_in) in [
+            ("{}", false, false),
+            (r#"{"disk":{"auto":true}}"#, true, false),
+            (r#"{"disk":{"pluginsTakenIn":true}}"#, false, true),
+            (
+                r#"{"disk":{"auto":true,"pluginsTakenIn":true}}"#,
+                true,
+                true,
+            ),
+        ] {
+            let c: Config = serde_json::from_str(json).unwrap();
+            assert_eq!(
+                (c.disk.auto, c.disk.plugins_taken_in),
+                (auto, taken_in),
+                "{json}"
+            );
+            let want: serde_json::Value = serde_json::from_str(json).unwrap();
+            let got = serde_json::to_value(&c).unwrap();
+            assert_eq!(got.get("disk"), want.get("disk"), "{json}");
+        }
+    }
+
     // Emeritus is off until turned on and says nothing until set; its
     // threshold is 300k tokens or 70% of the window, whichever comes
     // first, one rule for main agents and subagents alike.
@@ -1805,14 +1911,14 @@ mod tests {
         let j = serde_json::to_string(&Config::default()).unwrap();
         assert!(!j.contains("convoView"), "{j}");
         let c = Config {
-            convo_view: "catch-up".into(),
+            convo_view: "orchestrator".into(),
             ..Config::default()
         };
         let b = crate::json::to_vec(&c).unwrap();
         let s = String::from_utf8(b.clone()).unwrap();
-        assert!(s.contains(r#""convoView":"catch-up""#), "{s}");
+        assert!(s.contains(r#""convoView":"orchestrator""#), "{s}");
         let back: Config = crate::json::from_slice(&b).unwrap();
-        assert_eq!(back.convo_view, "catch-up");
+        assert_eq!(back.convo_view, "orchestrator");
     }
 
     #[test]

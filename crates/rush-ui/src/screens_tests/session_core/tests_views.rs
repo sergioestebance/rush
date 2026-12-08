@@ -12,7 +12,7 @@ use super::*;
 use crate::frame::Mouse;
 
 /// A turn with an edit to a file, a task list and the context used.
-fn worked(m: &mut Model) {
+pub(super) fn worked(m: &mut Model) {
     let now = m.now;
     sess(m).sent("fix the parser".into(), Vec::new(), now - 60_000);
     let call = Call {
@@ -122,7 +122,7 @@ fn worked(m: &mut Model) {
     );
 }
 
-fn opened(w: usize, h: usize) -> Model {
+pub(super) fn opened(w: usize, h: usize) -> Model {
     let fake = Fake::new();
     let mut m = open(agent("steer", State::Idle), &fake, w, h);
     worked(&mut m);
@@ -371,7 +371,7 @@ fn changes_view() {
     press(&mut m, "enter");
     let s = screen(&mut m);
     assert!(
-        s[y + 1].starts_with("  ▏ ▾   /src/"),
+        s[y + 1].starts_with("  ▍ ▾   /src/"),
         "picked and open: {}",
         s[y + 1]
     );
@@ -1515,14 +1515,18 @@ fn the_task_row_on_the_box() {
         "{:?}",
         s[y]
     );
-    assert!(s[y].contains("all tasks ›"));
+    assert!(!s[y].contains("all tasks ›"), "only under the open list");
     assert!(s[y + 1].trim_start().starts_with('╭'), "on the box");
     click(&mut m, MouseKind::Down(Button::Left), 10, y);
     let s = screen(&mut m);
     let y = row_with(&mut m, "▾ Tasks").expect("opened");
     assert!(s[y + 1].contains("✓ Read the parser"), "{:?}", s[y + 1]);
     assert!(s[y + 2].contains("■ Fixing the bug"));
-    assert!(s[y + 3].contains("☐ Run the tests"));
+    assert!(
+        s[y + 3].contains("☐ Run the tests  all tasks ›"),
+        "{:?}",
+        s[y + 3]
+    );
     assert!(s[y + 4].trim_start().starts_with('╭'));
     click(&mut m, MouseKind::Down(Button::Left), 10, y + 2);
     assert_eq!(
@@ -1530,6 +1534,34 @@ fn the_task_row_on_the_box() {
         "tasks"
     );
 }
+
+/// ↑ from the box lands on the task row's head: enter shuts and opens the
+/// list, ↓ is back in the box, → from open is the Tasks view.
+#[test]
+fn the_task_row_by_keys() {
+    let mut m = opened(120, 40);
+    screen(&mut m);
+    press(&mut m, "up");
+    assert!(row_with(&mut m, "▍ ▸ Tasks").is_some(), "picked, shut");
+    press(&mut m, "enter");
+    assert!(row_with(&mut m, "▍ ▾ Tasks").is_some(), "enter opens it");
+    press(&mut m, "left");
+    assert!(row_with(&mut m, "▍ ▸ Tasks").is_some(), "← shuts it");
+    press(&mut m, "down");
+    assert!(
+        row_with(&mut m, "  ▸ Tasks").is_some(),
+        "↓ is the box's again"
+    );
+    assert!(row_with(&mut m, "▍ ▸ Tasks").is_none());
+    press(&mut m, "up");
+    press(&mut m, "right");
+    press(&mut m, "right");
+    assert_eq!(
+        crate::screens::session_core::views::view_name(&m, KEY),
+        "tasks"
+    );
+}
+
 /// With room right of the conversation's text (from 171 wide less the
 /// map), the tasks and what the session changed sit in a column there,
 /// at the foot beside the newest turn, and leave the box; a click on a task opens Tasks, on a file Changes
@@ -1549,7 +1581,9 @@ fn the_column_beside_a_wide_conversation() {
     assert_eq!(x, 2 + 139, "{:?}", s[y]);
     assert!(s[y + 1].contains("✓ Read the parser"));
     assert!(s[y + 2].contains("■ Fixing the bug"));
-    assert!(s[y + 3].contains("☐ Run the tests"));
+    // The column's own head opens Tasks: "all tasks ›" is the box's list's.
+    assert!(s[y + 3].contains("☐ Run the tests"), "{:?}", s[y + 3]);
+    assert!(!s[y + 3].contains("all tasks ›"), "{:?}", s[y + 3]);
     let c = row_with(&mut m, "▌ Changes  +1 −1").expect("the changes");
     assert_eq!(c, y + 5, "a row apart");
     assert!(s[c + 1].contains("/src/checkout/src/parse.rs"));
@@ -1576,7 +1610,7 @@ fn the_column_beside_a_wide_conversation() {
     // Narrower, they sit on the box again.
     let mut m = opened(170, 40);
     let s = screen(&mut m);
-    assert!(s.iter().any(|l| l.contains("all tasks ›")));
+    assert!(s.iter().any(|l| l.contains("▸ Tasks")));
 }
 
 /// Every view, at every width from nothing to wide and short heights,
@@ -1850,10 +1884,101 @@ fn shell_writes_in_changes() {
     );
 }
 
+/// A list past thirty files says its edits first and what only shell
+/// commands wrote under one row after them, shut; opened, those are
+/// under their folders, each shut with how many it holds. Not Go's.
+#[test]
+fn a_long_changes_list_folds() {
+    let mut m = opened(140, 40);
+    let now = m.now;
+    sess(&mut m).info.cwd = "/src/checkout".into();
+    let files: Vec<String> = (0..40)
+        .map(|i| format!("{}/f{i}.rs", if i < 25 { "gen" } else { "out" }))
+        .collect();
+    let call = Call {
+        id: "b1".into(),
+        name: "Bash".into(),
+        kind: ToolKind::Shell,
+        input: Input {
+            command: format!("touch {}", files.join(" ")),
+            ..Input::default()
+        },
+        ..Call::default()
+    };
+    for (role, part) in [
+        (
+            "assistant",
+            Part {
+                kind: PartKind::ToolCall,
+                call: Some(Box::new(call)),
+                ..Part::default()
+            },
+        ),
+        (
+            "user",
+            Part {
+                kind: PartKind::ToolResult,
+                output: Some(Box::new(Output {
+                    call_id: "b1".into(),
+                    ..Output::default()
+                })),
+                ..Part::default()
+            },
+        ),
+    ] {
+        sess(&mut m).apply(
+            &Event::Message(Message {
+                role: role.into(),
+                id: format!("{role}-touch"),
+                parts: vec![part],
+                ..Message::default()
+            }),
+            now - 15_000,
+        );
+    }
+    assert!(crate::screens::session_core::views::show_view(
+        &mut m, KEY, "changes"
+    ));
+    let s = screen(&mut m);
+    let y = row_with(&mut m, "This session").unwrap();
+    assert!(
+        s[y].contains("1 file · +1 −1 · 0 of 1 reviewed") && !s[y].contains("by shell"),
+        "{}",
+        s[y]
+    );
+    let more = row_with(&mut m, "40 more by shell, their lines not counted").expect("its row");
+    assert!(s[more].trim_start().starts_with('▸'), "{}", s[more]);
+    assert!(s[more - 1].contains("parse.rs"), "after the edits");
+    assert_eq!(row_with(&mut m, "f0.rs"), None, "shut");
+    conn(&mut m, KEY).vs.open.insert("more:shell".into(), true);
+    let s = screen(&mut m);
+    assert!(
+        s[more + 1].contains("▸ gen/") && s[more + 1].trim_end().ends_with("25 files"),
+        "{}",
+        s[more + 1]
+    );
+    assert!(
+        s[more + 2].contains("▸ out/") && s[more + 2].trim_end().ends_with("15 files"),
+        "{}",
+        s[more + 2]
+    );
+    conn(&mut m, KEY).vs.open.insert("dir:s:gen/".into(), true);
+    let s = screen(&mut m);
+    assert!(
+        s[more + 2].contains("f0.rs") && s[more + 2].trim_end().ends_with("by shell   #2"),
+        "{}",
+        s[more + 2]
+    );
+    assert!(
+        !s[more + 2].contains("gen/f0.rs"),
+        "its name, under its folder"
+    );
+}
+
 /// A finished turn whose last message wants something of you ends with a
 /// Needs-you section, laid out by the model that read it; a click on a
-/// reply puts it in the box (turnwants.go needsOf, rushmode.go
-/// actOnNeeds).
+/// reply sends it, and its key puts it in the box (turnwants.go needsOf,
+/// rushmode.go actOnNeeds).
 #[test]
 fn needs_you_under_the_last_answer() {
     use crate::screens::session_core::turnwants::{TurnState, TurnWants, needs_of};
@@ -1886,18 +2011,28 @@ fn needs_you_under_the_last_answer() {
     let y = row_with(&mut m, "Needs you · approve PR #52").expect("the section");
     assert!(s[y].contains("╭ ! Needs you"), "{}", s[y]);
     let r = row_with(&mut m, "yes, ship it").expect("the reply");
-    assert!(s[r].contains(" 1  yes, ship it") && s[r].contains("click to reply"));
+    assert!(s[r].contains(" 1  yes, ship it") && s[r].contains("click sends"));
     assert!(s[r + 1].contains(" 2  not yet"), "{}", s[r + 1]);
     assert!(s[r + 2].contains(" ✎  Something else"), "{}", s[r + 2]);
     let x = s[r].find("yes").unwrap();
     let x = rush_core::text::width(&s[r][..x]);
+    // A click on a reply with something already in the box sends
+    // nothing and leaves what you were writing.
+    conn(&mut m, KEY).input.set("half a thought");
     click(&mut m, MouseKind::Down(Button::Left), x, r);
     click(&mut m, MouseKind::Up(Button::Left), x, r);
-    assert_eq!(input(&mut m), "yes, ship it");
-    assert_eq!(flash(&m), "in your message box · enter sends it");
-    // ↑ from the empty box picks the row for your own words; a reply's
-    // number puts it in the box, the box has the keys again.
+    assert_eq!(input(&mut m), "half a thought");
+    assert_eq!(
+        flash(&m),
+        "your message box has a draft · send or clear it first"
+    );
+    assert!(needs_sent(&fake).is_empty(), "{:?}", needs_sent(&fake));
+    // ↑ from the empty box lands on the task row's head, and again picks
+    // the row for your own words; a reply's number puts it in the box to
+    // change first, the box has the keys again.
     conn(&mut m, KEY).input.clear();
+    press(&mut m, "up");
+    assert_eq!(m.session.as_ref().unwrap().sel, "tasks");
     press(&mut m, "up");
     let own = rush_convo::render::needs_ref(rush_convo::render::NEEDS_OWN, "");
     assert_eq!(m.session.as_ref().unwrap().sel, own);
@@ -1905,12 +2040,14 @@ fn needs_you_under_the_last_answer() {
     assert!(s[r + 2].contains("enter types it"), "{}", s[r + 2]);
     press(&mut m, "2");
     assert_eq!(input(&mut m), "not yet");
+    assert_eq!(flash(&m), "in your message box · enter sends it");
     assert_eq!(m.session.as_ref().unwrap().sel, "");
     // A number typed into the box is only typed.
     press(&mut m, "1");
     assert_eq!(input(&mut m), "not yet1");
     // Enter on the row for your own words gives the box the keys.
     conn(&mut m, KEY).input.clear();
+    press(&mut m, "up");
     press(&mut m, "up");
     press(&mut m, "enter");
     assert_eq!(m.session.as_ref().unwrap().sel, "");
@@ -1922,6 +2059,11 @@ fn needs_you_under_the_last_answer() {
     click(&mut m, MouseKind::Up(Button::Left), 8, o);
     assert_eq!(m.session.as_ref().unwrap().sel, "");
     assert_eq!(flash(&m), "type your answer · enter sends it");
+    // A click on a reply, the box empty, sends it: no second step.
+    click(&mut m, MouseKind::Down(Button::Left), x, r);
+    click(&mut m, MouseKind::Up(Button::Left), x, r);
+    assert_eq!(input(&mut m), "");
+    assert_ne!(flash(&m), "in your message box · enter sends it");
     // A turn after it: what was read is of the one before.
     m.agents[0].job.updated_at = NOW;
     let a = m.agents[0].clone();
@@ -1989,15 +2131,132 @@ fn needs_you_commands_copy() {
     press(&mut m, "super+c");
     assert_eq!(
         m.pending_copy.as_deref(),
-        Some("Needs you · approve PR #52\nmake ship\ngit push origin main\nyes, ship it")
+        Some(
+            "Needs you · approve PR #52\nmake ship\ngit push origin main\nrun them for me\nyes, ship it"
+        )
     );
 }
 
-/// ← in the conversation goes back a stage at a time: it closes the open
-/// step the pick is on, then, with nothing open, drops the pick to the
-/// message box, and from the box goes back to the Agents list.
+/// A session whose last turn was read as wanting two commands run or a
+/// reply.
+fn needs_two_commands() -> (Model, std::sync::Arc<Fake>) {
+    use crate::screens::session_core::turnwants::{TurnState, TurnWants};
+    use rush_convo::render::NeedsItem;
+    let fake = Fake::new();
+    let mut a = agent("steer", State::Done);
+    a.job.updated_at = NOW - 60_000;
+    let mut m = open(a, &fake, 120, 40);
+    worked(&mut m);
+    let item = |k: &str, t: &str| NeedsItem {
+        kind: k.into(),
+        text: t.into(),
+    };
+    m.kept::<TurnState>().got.insert(
+        KEY.into(),
+        TurnWants {
+            at: NOW - 60_000,
+            wants: "you".into(),
+            line: "approve PR #52".into(),
+            ui: vec![
+                item("run", "make ship"),
+                item("run", "git push origin main"),
+                item("reply", "yes, ship it"),
+            ],
+            ..TurnWants::default()
+        },
+    );
+    (m, fake)
+}
+
+/// What the fake host was asked to send, in order.
+fn needs_sent(fake: &Fake) -> Vec<String> {
+    fake.ops()
+        .into_iter()
+        .filter_map(|o| match o {
+            Op::Send { text, .. } => Some(text),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A click on a reply of the Needs-you card sends it, and the row under
+/// the card's commands asks the agent to run them: each in one step,
+/// nothing left in the box to send. (The session isn't one rush hosts
+/// here, so what goes is resumed with, not an op the fake host records;
+/// the words that go are run_for_me's.)
 #[test]
-fn left_closes_then_leaves_the_pick_then_the_session() {
+fn needs_you_clicks_send() {
+    use crate::screens::session_core::turnwants::run_for_me;
+    let (mut m, fake) = needs_two_commands();
+    let s = screen(&mut m);
+    let run = row_with(&mut m, "run them for me").expect("the row");
+    assert!(
+        s[run].contains("↩ run them for me") && s[run].contains("click sends"),
+        "{}",
+        s[run]
+    );
+    assert!(
+        s[run - 1].contains("$ git push origin main"),
+        "{}",
+        s[run - 1]
+    );
+    let x = col_of(&s[run], "run them");
+    click(&mut m, MouseKind::Down(Button::Left), x, run);
+    click(&mut m, MouseKind::Up(Button::Left), x, run);
+    assert_eq!(input(&mut m), "", "sent, not left in the box");
+    assert_ne!(flash(&m), "in your message box · enter sends it");
+    assert!(needs_sent(&fake).is_empty(), "{:?}", needs_sent(&fake));
+
+    let (mut m, _fake) = needs_two_commands();
+    let s = screen(&mut m);
+    let r = row_with(&mut m, "yes, ship it").expect("the reply");
+    let x = col_of(&s[r], "yes, ship");
+    click(&mut m, MouseKind::Down(Button::Left), x, r);
+    click(&mut m, MouseKind::Up(Button::Left), x, r);
+    assert_eq!(input(&mut m), "", "sent, not left in the box");
+    assert_ne!(flash(&m), "in your message box · enter sends it");
+
+    assert_eq!(
+        run_for_me("make ship\ngit push origin main"),
+        "Run these for me:\n```sh\nmake ship\ngit push origin main\n```"
+    );
+    assert_eq!(run_for_me("make ship"), "Run `make ship` for me.");
+    assert_eq!(
+        run_for_me("echo `date`"),
+        "Run this for me:\n```sh\necho `date`\n```"
+    );
+}
+
+/// A reading that asks something of you with nothing laid out to act on
+/// draws no section: its heading alone said nothing the message hadn't.
+#[test]
+fn needs_you_with_nothing_to_act_on_is_not_drawn() {
+    use crate::screens::session_core::turnwants::{TurnState, TurnWants, needs_of};
+    let fake = Fake::new();
+    let mut a = agent("steer", State::Done);
+    a.job.updated_at = NOW - 60_000;
+    let mut m = open(a.clone(), &fake, 120, 40);
+    worked(&mut m);
+    m.kept::<TurnState>().got.insert(
+        KEY.into(),
+        TurnWants {
+            at: NOW - 60_000,
+            wants: "ask".into(),
+            line: "which theme to keep".into(),
+            quote: "which theme".into(),
+            ..TurnWants::default()
+        },
+    );
+    assert_eq!(needs_of(&m, &a).reason, "");
+    screen(&mut m);
+    assert!(row_with(&mut m, "Needs you").is_none());
+}
+
+/// ← in the conversation goes back a stage at a time, as Go's leavePane:
+/// it closes the open step the pick is on, then lets go of the row, then
+/// goes from the empty box to the Agents list.
+#[test]
+fn left_closes_then_steps_back_to_the_list() {
     let mut m = opened(120, 40);
     let s = screen(&mut m);
     let y = row_with(&mut m, "parse.rs").expect("the step");
@@ -2009,14 +2268,14 @@ fn left_closes_then_leaves_the_pick_then_the_session() {
     press(&mut m, "right");
     let open = |m: &Model| m.session.as_ref().unwrap().o.open.get(&picked).copied();
     assert_eq!(open(&m), Some(true), "→ opens the step");
-    // 1st: it closes, the pick stays on its header.
+    // It closes, the pick stays on its header.
     press(&mut m, "left");
     assert_eq!(open(&m), Some(false), "← closes the step");
     assert_eq!(m.session.as_ref().unwrap().sel, picked);
-    // 2nd: nothing open, so off the row, to the box.
+    // Nothing open: ← lets go of the row, to the box.
     press(&mut m, "left");
     assert!(m.session.as_ref().is_some_and(|v| v.sel.is_empty()));
-    // 3rd: from the box, back to the list.
+    // ← from the empty box: back to the list.
     press(&mut m, "left");
     assert!(m.session.is_none(), "back to the Agents list");
 }

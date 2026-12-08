@@ -22,14 +22,17 @@
 
 pub mod actions;
 pub mod agentrows;
+pub mod bare;
 pub mod cards_host;
 pub mod carry;
 pub mod changes;
+pub mod needsjump;
 // What fills a session's context window, drawn, is the base's (the accounts' info sheet draws it too).
 pub use rush_ui_base::context;
 pub mod conversation;
 pub mod dock;
 pub mod emeritus;
+pub mod evict;
 pub mod exchange;
 pub mod finish;
 pub mod history;
@@ -64,7 +67,6 @@ pub mod side;
 pub mod slash;
 pub mod spawned;
 pub mod start;
-pub mod storywatch;
 pub mod subbox;
 pub mod subfollow;
 pub mod subname;
@@ -89,8 +91,8 @@ use std::collections::HashMap;
 // rush-ui. Each is the one module, not a copy. (The base's changes,
 // finish, jobprocs and turnwants are named in full: this crate has its own.)
 use rush_ui_base::{
-    accounts, agentry, clanker, frame, header, imagerefs, keybind, list, look, mention, model,
-    overlay, rooms, sess, session, shells, sidecol, spawns, split, startdir, style, worker,
+    accounts, agentry, clanker, frame, header, imagerefs, keybind, list, look, model, overlay,
+    sess, session, shells, sidecol, spawns, split, startdir, style, worker,
 };
 
 // Every test runs in a throwaway home (rush-testenv).
@@ -118,12 +120,16 @@ pub fn register(x: &mut Ext) {
     // ctrl+b backgrounds what the turn waits on before /btw has it
     // (paneKey :4003).
     x.session_keys.insert(0, jobkeys::ctrl_b);
-    // Focus in the column beside the conversation (→ from the box or the
-    // conversation): its keys come before everything else's.
+    // Focus in the column beside the conversation (tab or } from the box
+    // or the conversation): its keys come before everything else's.
     x.session_keys.insert(0, side::focus_key);
-    // And in the views panel standing in its place.
+    // And in the views panel standing in its place; the keys between
+    // panes there first, as in the column.
     x.session_keys
         .insert(0, rush_ui_plugin_ui::views::beside::focus_key);
+    x.session_keys.insert(0, keys::panel_pane_key);
+    // ctrl+n: to the agent that waits on you elsewhere (Rust-only).
+    x.session_keys.insert(0, needsjump::key);
     // A memory file being edited has every key first.
     x.session_keys.push(memedit::key);
     x.session_keys.push(memedit::draft_key);
@@ -134,9 +140,12 @@ pub fn register(x: &mut Ext) {
     // A shell block picked in the conversation, and the box's ! mode,
     // before esc twice and the box's own keys (shellbox.rs).
     x.session_keys.push(shellbox::key);
+    // A hosted child's own session: esc from its empty box is back in
+    // its parent, alt+↑↓ its siblings, before esc twice and the box.
+    x.session_keys.push(subpane::child_key);
     x.session_keys.push(keys::esc_twice);
     // The conversation's views: the key through them, and enter on a
-    // catch-up card or a trail's step, before a picked row's own keys.
+    // turn or a step in another view, before a picked row's own keys.
     x.session_keys.push(presets::key);
     x.session_keys.push(viewsuggest::key);
     x.session_keys.push(textsel::key);
@@ -155,6 +164,8 @@ pub fn register(x: &mut Ext) {
     x.session_dock.push(dock::dock);
     x.session_body.push(views::body);
     x.session_head.push(views::head);
+    // A password pasted into a box's field (shellbox.rs) goes there.
+    x.paste.push(shellbox::paste);
     x.paste.push(subbox::paste);
     x.paste.push(keys::paste);
     // The views beside the conversation have the pointer over them first.
@@ -183,6 +194,8 @@ pub fn register(x: &mut Ext) {
     x.on_fleet.push(finish::on_fleet);
     // The agent you were in when rush last closed, opened again.
     reopen::register(x);
+    // What sessions out of sight for a while hold of their runs, let go.
+    evict::register(x);
     x.status.push(dock::status);
     // The views' dropdown under the Conversation tab, while open, has the
     // keys and the pointer before anything else.
@@ -198,6 +211,9 @@ pub fn register(x: &mut Ext) {
     x.session_keys.insert(0, subpane::key);
     x.mouse.insert(0, subpane::mouse);
     x.mouse.insert(0, subpane::crumb_click);
+    // A bare hosted view's strip and agents have the pointer over them
+    // before anything (bare.rs): the Session's header isn't drawn there.
+    x.mouse.insert(0, bare::mouse);
     x.here_keys.push(subpane::here_keys);
 }
 
@@ -430,6 +446,10 @@ pub struct Conn {
     /// The box runs what's typed as a shell command (`!` typed into it
     /// empty): enter runs it in the session's folder (shellbox.rs).
     pub bang: bool,
+    /// When it was last seen shown (opened, beside the list, a tile's),
+    /// 0 for not yet: its runs' conversations are let go once it hasn't
+    /// been for a while (evict.rs; Rust-only).
+    pub shown_at: Ms,
 }
 
 impl std::ops::Deref for Conn {

@@ -140,6 +140,26 @@ pub struct Config {
     /// started without one (by /clear, say).
     #[serde(rename = "nameFirst", skip_serializing_if = "zero")]
     pub name_first: bool,
+    /// The name a model last gave it (title.rs). While name is still
+    /// this, the session is named again when its direction changes; a
+    /// name you set is never this, so it stays. Rust-only.
+    #[serde(rename = "autoTitle", skip_serializing_if = "String::is_empty")]
+    pub auto_title: String,
+    /// The message that named it, for one started without a prompt
+    /// (name_first): what naming it again is told it began with.
+    #[serde(rename = "titleFirst", skip_serializing_if = "String::is_empty")]
+    pub title_first: String,
+    /// Your latest messages, oldest first, each cut short: what naming it
+    /// again reads. Not rush's own notes, nor other agents' messages.
+    #[serde(
+        rename = "titleRecent",
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "nullvec::deserialize"
+    )]
+    pub title_recent: Vec<String>,
+    /// How many messages of yours came since it was last named.
+    #[serde(rename = "titleSince", skip_serializing_if = "zero")]
+    pub title_since: u32,
     /// Files attached to the first message.
     #[serde(
         skip_serializing_if = "Vec::is_empty",
@@ -535,8 +555,8 @@ pub struct Info {
     pub detail: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub needs: String,
-    /// The permissions it waits on, each in full: what a parent that
-    /// answers for it reads (answer_agent). Rust-only.
+    /// The permissions it waits on, each in full: what the card in its
+    /// parent's session reads. Rust-only.
     #[serde(
         skip_serializing_if = "Vec::is_empty",
         deserialize_with = "nullvec::deserialize"
@@ -764,6 +784,10 @@ pub struct Info {
     /// The session that took over from it, once it's retired.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub successor: String,
+    /// What it has done, for the list's WORK column (Rust-only, work.rs):
+    /// its task list's tasks done and in all, the files its edits changed.
+    #[serde(skip_serializing_if = "rush_core::agent::Work::is_empty")]
+    pub work: rush_core::agent::Work,
 }
 
 /// Each queued message's images: a message with none is null, as Go

@@ -46,6 +46,7 @@ pub mod lines;
 pub mod longtask;
 pub mod memshare;
 pub mod name;
+pub mod native;
 pub mod op;
 pub mod open;
 pub mod pack;
@@ -59,6 +60,7 @@ pub mod shim;
 pub mod stuck;
 pub mod subtool;
 pub mod sys;
+pub mod taskwatch;
 pub mod timer;
 pub mod title;
 pub mod tmp;
@@ -70,6 +72,7 @@ pub mod views;
 pub mod viewstale;
 pub mod viewwords;
 pub mod wire;
+pub mod work;
 pub mod workspace;
 
 #[cfg(test)]

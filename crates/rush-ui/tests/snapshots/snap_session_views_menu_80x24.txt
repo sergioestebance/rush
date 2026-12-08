@@ -9,13 +9,13 @@
     checkout · main    Claude Code · open in a terminal · /rush copies it here
     Conversation ▾   Overview   Changes    [ ] views      esc back to the list
 ───━━━━━━━━━━━━━━━━─────────────────────────────────────────────────────────────
-  ▍ ▸ ● Normal     everything, as usual
-  ▍     Chat       what did we say?
-  │     Code       what did it change?                                     7s
-  │     Catch-up   what happened while I was away?
-  ▍     Trail      where did the time go?
-  ▍     Live       what is it doing?
-  ▍   ↑↓ · enter shows it · esc closes                           1 step   13s
+  ▍ ▸ ● Normal        everything, as usual
+        Chat          what did we say?
+  ▍     Code          what did it change?
+  │     Orchestrator  who's doing what?                                    7s
+  ▍   ↑↓ · enter shows it · esc closes
+  ▍ Fixed it.
+  ▍                                                              1 step   13s
 
 
   ╭─ open in a terminal, so it can't take messages here ──────────────────────╮

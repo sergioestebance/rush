@@ -75,21 +75,30 @@ pub struct Cfg {
     /// How long, in hours, done work waits before the tidy-up: 0 the
     /// default (3h), below 0 never.
     pub cleanup_hours: i64,
-    /// Settings › Disk and memory: the free disk, in GB, and the minutes
-    /// under memory pressure that have rush offer a cleanup agent (0 the
+    /// Settings › Disk's "Offer a cleanup when disk is under" and
+    /// General's Memory: the free disk, in GB, and the minutes under
+    /// memory pressure that have rush offer a cleanup agent (0 the
     /// default, -1 never).
     #[serde(rename = "cleanupDiskGB")]
     pub cleanup_disk_gb: i64,
     #[serde(rename = "cleanupRAMMinutes")]
     pub cleanup_ram_minutes: i64,
-    /// The free disk, in GB, that's dire (super::dire): 0 the default, -1
-    /// never.
+    /// The free disk, in GB, that's dire (super::dire; Settings › Disk's
+    /// "When nearly full, clean anyway under"): 0 the default, -1 never.
     #[serde(rename = "cleanupDireGB")]
     pub cleanup_dire_gb: i64,
+    /// The disk engine's switch, "Clean on its own when disk is low"
+    /// (Config.Disk.Auto; super::diskauto). Rust-only.
+    #[serde(skip)]
+    pub disk_auto: bool,
     /// Settings › General's Hibernate after, in minutes: 0 never
     /// (Config.Hibernate.AfterMinutes).
     #[serde(skip)]
     pub hibernate_minutes: i64,
+    /// Settings › Disk's Spotlight and Time Machine switches
+    /// (super::diskauto's quiet pass). Rust-only.
+    #[serde(skip)]
+    pub quiet: rush_fleet::disk::quiet::Quiet,
 }
 
 impl Cfg {
@@ -105,7 +114,12 @@ impl Cfg {
             cleanup_disk_gb: c.cleanup_disk_gb,
             cleanup_ram_minutes: c.cleanup_ram_minutes,
             cleanup_dire_gb: c.cleanup_dire_gb,
+            disk_auto: c.disk.auto,
             hibernate_minutes: c.hibernate.after_minutes,
+            quiet: rush_fleet::disk::quiet::Quiet {
+                scratch: c.quiets_scratch(),
+                projects: c.quiet_projects,
+            },
         };
         let done = st
             .overlay
@@ -314,6 +328,12 @@ impl<'a> Ag<'a> {
 
     pub fn busy(&self) -> bool {
         self.a.busy()
+    }
+
+    /// In a turn, waiting on you in one, or its background work still
+    /// running after it: what it builds may be changing.
+    pub fn in_turn(&self) -> bool {
+        self.a.job.live() || self.busy()
     }
 
     pub fn waiting(&self) -> bool {

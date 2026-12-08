@@ -118,12 +118,7 @@ fn view_tool() -> Tool {
 /// contact_sheet only reads images (as their pixels) and writes the sheet.
 pub fn names() -> Vec<String> {
     let mut out = vec![show_tool().name, view_tool().name];
-    out.extend(
-        agent_tools()
-            .into_iter()
-            .map(|t| t.name)
-            .filter(|n| n != ANSWER_AGENT), // the caller's permissions judge it
-    );
+    out.extend(agent_tools().into_iter().map(|t| t.name));
     out.extend(remind_tools().into_iter().map(|t| t.name));
     out.push(sheet::sheet_tool().name);
     out.push(retire_tool().name); // it only asks: rush hands over at the turn's end
@@ -420,6 +415,20 @@ pub fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// agent_send goes in the background unless told to wait
+    /// (Rust-only).
+    #[test]
+    fn agent_send_waits_only_when_asked() {
+        for (raw, background) in [
+            (r#"{"id":"a1","prompt":"go"}"#, true),
+            (r#"{"id":"a1","prompt":"go","background":true}"#, true),
+            (r#"{"id":"a1","prompt":"go","background":false}"#, false),
+        ] {
+            let got: SendInput = rush_state::json::from_slice(raw.as_bytes()).unwrap();
+            assert_eq!(got.background, background, "{raw}");
+        }
+    }
 
     fn rpc(msg: &str) -> Value {
         serde_json::from_slice(&handle(msg.as_bytes())).unwrap()
@@ -800,10 +809,6 @@ mod tests {
             "remind is listed where no reminders are kept"
         );
         let n = names();
-        assert!(
-            !n.iter().any(|t| t == ANSWER_AGENT),
-            "answer_agent would go unjudged"
-        );
         assert!(
             n.iter().any(|t| t == "remind") && n.iter().any(|t| t == "reminders"),
             "reminder tools would ask"

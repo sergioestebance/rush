@@ -132,6 +132,9 @@ struct RunMeta {
     depth: i64,
     agent_type: String,
     description: String,
+    /// The meta file says the run finished (Claude Code writes it as the
+    /// run ends, after the file was first read).
+    finished: bool,
     /// When the run's transcript was last written, as last looked;
     /// run_seen is whether it has been.
     run_mod: Ms,
@@ -312,7 +315,7 @@ impl SubagentRuns {
             }
             // A meta file is written once, as its run starts: one read
             // whole isn't looked at again.
-            if !m.read || m.tool_use.is_empty() {
+            if !m.read || m.tool_use.is_empty() || !m.finished {
                 let p = dir.join(format!("agent-{}.meta.json", m.id));
                 let Ok(fi) = std::fs::metadata(&p) else {
                     continue;
@@ -322,6 +325,7 @@ impl SubagentRuns {
                     (m.modified, m.size, m.read) = (fmod, fi.len(), true);
                     (m.tool_use, m.depth) = (String::new(), 1);
                     (m.agent_type, m.description) = (String::new(), String::new());
+                    m.finished = false;
                     if let Some(v) = std::fs::read(&p)
                         .ok()
                         .and_then(|b| serde_json::from_slice::<Meta>(&b).ok())
@@ -330,6 +334,7 @@ impl SubagentRuns {
                         m.depth = v.depth.max(1);
                         m.agent_type = v.agent_type;
                         m.description = v.description;
+                        m.finished = v.finished;
                     }
                 }
             }
@@ -343,6 +348,7 @@ impl SubagentRuns {
                 born_ns: m.modified.map(ns_of).unwrap_or(0),
                 path: run_path.to_string_lossy().into_owned(),
                 mod_time: m.run_mod,
+                finished: m.finished,
             });
         }
         (out, unread)
@@ -501,8 +507,14 @@ impl SubagentRuns {
             ids.extend(tag_texts(seg, "tool-use-id"));
             for id in ids {
                 let woke = self.woken.get(&id).copied().unwrap_or(0);
-                match self.ends.get(&id) {
-                    Some(e) if e.status == end.status && woke <= e.seq => {}
+                match self.ends.get_mut(&id) {
+                    // Seen again, it's the same end, kept from when first
+                    // seen: but as late as it's last seen, since the
+                    // transcripts are read one after another, not in the
+                    // order they were written (Rust-only).
+                    Some(e) if e.status == end.status && woke <= e.seq => {
+                        e.seq = e.seq.max(end.seq);
+                    }
                     _ => {
                         self.ends.insert(id, end.clone());
                     }
@@ -518,6 +530,10 @@ impl SubagentRuns {
     pub fn state(&self, id: &str, tool_use_id: &str) -> (RunState, String, Ms) {
         let (mut run, mut done): (i64, i64) = (-1, -1);
         let mut end = RunEnd::default();
+        // When it was launched in the background, while that's what says
+        // it runs: a run another run started is launched in that run's
+        // transcript, read after the session's, where its end is told.
+        let mut launched: Ms = 0;
         if !tool_use_id.is_empty()
             && let Some(c) = self.calls.get(tool_use_id)
         {
@@ -525,6 +541,7 @@ impl SubagentRuns {
                 run = c.seq as i64;
             } else if c.is_async {
                 run = c.res_seq as i64;
+                launched = c.at;
             } else {
                 done = c.res_seq as i64;
                 end = RunEnd {
@@ -549,12 +566,17 @@ impl SubagentRuns {
                 && w as i64 > run
             {
                 run = w as i64;
+                launched = 0;
             }
         }
         if run < 0 && done < 0 {
             return (RunState::Unknown, String::new(), 0);
         }
-        if run > done {
+        // Its end told after its launch, by their times, is its end, read
+        // in whichever order (Rust-only: a nested run stayed running for
+        // a day, its end read before its launch).
+        let ended_after = done >= 0 && launched != 0 && end.at >= launched;
+        if run > done && !ended_after {
             return (RunState::Running, String::new(), 0);
         }
         (RunState::Done, end.status, end.at)
@@ -630,7 +652,8 @@ impl SubagentRuns {
         self.read_for(path, &runs);
         self.running.clear();
         for x in runs {
-            if !self.going(&x.id, &x.tool_use_id, x.mod_time, now).0 {
+            // A run its meta says finished is never working again.
+            if x.finished || !self.going(&x.id, &x.tool_use_id, x.mod_time, now).0 {
                 continue;
             }
             if x.depth <= 1 {
@@ -769,6 +792,8 @@ struct Meta {
     agent_type: String,
     #[serde(deserialize_with = "nd")]
     description: String,
+    #[serde(deserialize_with = "nd")]
+    finished: bool,
 }
 
 /// The call that started the run whose meta file is at p: its toolUseId.
@@ -1128,6 +1153,30 @@ mod tests {
         );
     }
 
+    /// A run another run started is launched in that run's transcript,
+    /// read after the session's, which tells of its end: read that way
+    /// round, it has still ended, with or without its end told again
+    /// where it was launched (Rust-only: one stayed running for a day).
+    #[test]
+    fn a_nested_runs_end_read_before_its_launch() {
+        let end = r#"{"type":"queue-operation","operation":"enqueue","timestamp":"2026-11-15T18:50:58Z","content":"<task-notification>\n<task-id>a17</task-id>\n<tool-use-id>t9</tool-use-id>\n<status>completed</status>\n</task-notification>"}"#;
+        let launch = r#"{"type":"assistant","isSidechain":true,"timestamp":"2026-11-15T18:40:00Z","message":{"role":"assistant","content":[{"type":"tool_use","id":"t9","name":"Agent","input":{"description":"Research","run_in_background":true}}]}}"#;
+        let launched = r#"{"type":"user","isSidechain":true,"timestamp":"2026-11-15T18:40:01Z","toolUseResult":{"isAsync":true,"agentId":"a17"},"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t9","content":"Async agent launched successfully."}]}}"#;
+        let again = r#"{"isSidechain":true,"timestamp":"2026-11-15T18:50:59Z","attachment":{"type":"queued_command","prompt":"<task-notification>\n<task-id>a17</task-id>\n<tool-use-id>t9</tool-use-id>\n<status>completed</status>\n</task-notification>"}}"#;
+        for lines in [
+            vec![end, launch, launched],
+            vec![end, launch, launched, again],
+        ] {
+            let r = fed(&lines.iter().map(|l| l.to_string()).collect::<Vec<_>>());
+            let (st, status, _) = r.state("a17", "t9");
+            assert!(
+                st == RunState::Done && status == "completed",
+                "{} lines: {st:?} {status:?}",
+                lines.len()
+            );
+        }
+    }
+
     /// The lines given, read as the session's transcript's.
     fn fed(lines: &[String]) -> SubagentRuns {
         let mut r = SubagentRuns::new();
@@ -1282,6 +1331,31 @@ mod tests {
         assert!(r.clone_state().cut(ms(last)), "a copy forgets the restart");
         r.since = ms(last) - 60_000;
         assert_eq!(r.stats(&m, now()).direct, 1, "written since the restart");
+    }
+
+    /// Claude Code writes `"finished":true` into a run's meta as it ends,
+    /// after rush first read it: the run is never a running tile again,
+    /// however recently its transcript was written.
+    #[test]
+    fn a_run_its_meta_says_finished_isnt_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let main = dir.path().join("s.jsonl");
+        let subs = dir.path().join("s/subagents");
+        fs::create_dir_all(&subs).unwrap();
+        let meta = subs.join("agent-a1.meta.json");
+        fs::write(&meta, r#"{"toolUseId":"t1"}"#).unwrap();
+        fs::write(subs.join("agent-a1.jsonl"), "{}\n").unwrap();
+        fs::write(&main, r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Agent","input":{}}]}}"#.to_string() + "\n").unwrap();
+        let m = main.to_string_lossy();
+        let mut r = SubagentRuns::new();
+        assert_eq!(r.stats(&m, now()).direct, 1, "working");
+        fs::write(&meta, r#"{"toolUseId":"t1","finished":true}"#).unwrap();
+        set_mtime(&meta, SystemTime::now() + Duration::from_secs(5));
+        r.listed = 0;
+        r.dir_mod = None;
+        let st = r.stats(&m, now());
+        assert_eq!((st.direct, st.spawned), (0, 1), "finished");
+        assert!(r.running().is_empty());
     }
 
     /// A run's start is its meta file's time to the nanosecond, as Go's

@@ -86,7 +86,11 @@ pub fn cleaned_words(c: &Cleaned) -> String {
     if !c.ran.is_empty() {
         s += &format!(" · ran {}", c.ran.join(", "));
     }
-    if c.colima && c.ran.iter().any(|r| r.starts_with("docker")) {
+    // Said only when the trim didn't run (colima's command missing).
+    if c.colima
+        && c.ran.iter().any(|r| r.starts_with("docker"))
+        && !c.ran.iter().any(|r| r.starts_with("colima"))
+    {
         s += " · colima gives docker's space back once its VM trims its disk";
     }
     if let Some(e) = &c.failed {
@@ -102,9 +106,25 @@ pub fn cleaned_words(c: &Cleaned) -> String {
 /// run ends with, once each (pnpm store prune frees what node_modules
 /// linked). The free disk is read before and after. Rust-only.
 fn remove_caches(m: &mut Model, list: Vec<CacheFound>) {
+    // A session's build cache stays once it's in a turn again; those of
+    // sessions between turns go with their own processes not counted as
+    // work there (rush_fleet::process_cwds_but).
+    let (list, held): (Vec<CacheFound>, Vec<CacheFound>) = list.into_iter().partition(|c| {
+        c.session.is_empty() || agent_by_key(m, &c.session).is_none_or(|g| !g.in_turn())
+    });
+    if let Some(c) = held.first() {
+        m.flash_err(&format!(
+            "{}: its session is in a turn now; it stays",
+            tildify(&c.found.path)
+        ));
+    }
     if list.is_empty() {
         return;
     }
+    let pids: Vec<i32> = super::clean::between_sessions(m)
+        .iter()
+        .map(|b| b.pid)
+        .collect();
     let total: i64 = list.iter().map(|c| c.found.size).sum();
     m.flash(&format!("deleting {} of caches…", disk(total)));
     m.later(
@@ -112,7 +132,7 @@ fn remove_caches(m: &mut Model, list: Vec<CacheFound>) {
             let why = "ticked in Clean up";
             let before = rush_sys::sysinfo::read_disk().free;
             let rules = rush_fleet::cache_rules();
-            let cwds = rush_fleet::process_cwds();
+            let cwds = rush_fleet::process_cwds_but(&pids);
             let (cmds, folders): (Vec<CacheFound>, Vec<CacheFound>) = list
                 .into_iter()
                 .partition(|c| matches!(c.found.how, rush_fleet::How::Run(_)));
@@ -269,7 +289,7 @@ impl Doomed {
     fn size(&self, m: &Model) -> i64 {
         let st = data(m);
         if let Some(w) = &self.wt {
-            return w.size;
+            return w.frees();
         }
         if let Some(l) = &self.left {
             return l.size;
@@ -378,17 +398,35 @@ impl Doomed {
                 ])
             };
             let name = wt.path.rsplit('/').next().unwrap_or(&wt.path);
-            return vec![
+            let mut out = vec![
                 kind_line(
                     Kind::Worktree,
                     name,
                     "worktree · git removes it",
-                    &disk(wt.size),
+                    &disk(wt.frees()),
                     w,
                 ),
                 ln([plain("   "), sp(tildify(&wt.path), FAINT)]),
-                keeps,
             ];
+            if !wt.targets.is_empty() {
+                // Built for it outside it: they go too, once nothing uses
+                // them (rush_fleet::remove_worktree).
+                let names: Vec<&str> = wt
+                    .targets
+                    .iter()
+                    .map(|t| t.rsplit('/').next().unwrap_or(t))
+                    .collect();
+                out.push(fit(
+                    ln([
+                        plain("   "),
+                        sp("and what was built for it: ", DIM),
+                        sp(names.join(", "), FAINT),
+                    ]),
+                    w,
+                ));
+            }
+            out.push(keeps);
+            return out;
         }
         if let Some(l) = &self.left {
             let what = format!("left by {} · deleted", one_line(&l.agent.display_name));
@@ -899,7 +937,7 @@ pub fn ask_clean_all(m: &mut Model) {
 fn remove_wt(m: &mut Model, wt: Worktree, force: bool) {
     let name = wt.path.rsplit('/').next().unwrap_or(&wt.path).to_string();
     m.flash(&format!("removing {name}…"));
-    let (path, freed) = (wt.path.clone(), wt.size);
+    let (path, freed) = (wt.path.clone(), wt.frees());
     m.later(
         move || remove_worktree(&wt, force),
         move |m, r| {
@@ -1064,6 +1102,16 @@ mod tests {
                     None,
                 ),
                 "freed 1.0G as df measures it (2.0G → 3.0G free) · ran pnpm store prune, docker image prune -f · colima gives docker's space back once its VM trims its disk",
+            ),
+            (
+                c(
+                    2 * G,
+                    9 * G,
+                    &["docker volume prune -f", "colima ssh -- sudo fstrim -a"],
+                    true,
+                    None,
+                ),
+                "freed 7.0G as df measures it (2.0G → 9.0G free) · ran docker volume prune -f, colima ssh -- sudo fstrim -a",
             ),
             (
                 c(

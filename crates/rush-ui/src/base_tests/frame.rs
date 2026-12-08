@@ -254,7 +254,7 @@ fn page_tabs_look_alike_and_click() {
     assert_eq!(m.place, PlaceId::Settings);
     let f = screen(&mut m);
     assert!(
-        f[3].contains("RUSH      General   Usage   Keys   Plugins   Updates   Remote   [ ]"),
+        f[3].contains("RUSH      General   Usage   Keys   Plugins   Updates   Remote   Disk   [ ]"),
         "{f:?}"
     );
     assert!(under(&mut m, "General"));
@@ -511,11 +511,23 @@ fn chips_go_whole() {
     let chip = "[pasted text #1 · 5 lines: a b c d e]";
     let draft: Vec<char> = format!("look at {chip} please").chars().collect();
     let end = format!("look at {chip}").chars().count();
-    let e = edit_chips(&draft, end, None, &Press::of("backspace").unwrap()).unwrap();
-    assert_eq!(e.buf.iter().collect::<String>(), "look at  please");
-    assert_eq!(e.pos, "look at ".len());
-    // → onto it selects it whole; → again goes past.
+    // Backspace after it picks it whole (Rust-only: Go took it at once);
+    // the next takes it. Delete before it, the same.
     let at = "look at ".len();
+    for (key, from) in [("backspace", end), ("delete", at)] {
+        let e = edit_chips(&draft, from, None, &Press::of(key).unwrap()).unwrap();
+        assert_eq!(e.buf, draft, "{key} picks it");
+        let (p, a) = (e.pos, e.anchor.expect("picked"));
+        assert_eq!((p.min(a), p.max(a)), (at, end), "{key}");
+        let e = edit_chips(&draft, e.pos, e.anchor, &Press::of(key).unwrap()).unwrap();
+        assert_eq!(e.buf.iter().collect::<String>(), "look at  please", "{key}");
+        assert_eq!((e.pos, e.anchor), (at, None), "{key}");
+    }
+    // An image is a chip as a paste is.
+    let img: Vec<char> = "[Image #1]hello".chars().collect();
+    let e = edit_chips(&img, 10, None, &Press::of("backspace").unwrap()).unwrap();
+    assert_eq!((e.buf.len(), e.pos, e.anchor), (15, 10, Some(0)));
+    // → onto it selects it whole; → again goes past.
     let e = edit_chips(&draft, at, None, &Press::of("right").unwrap()).unwrap();
     assert_eq!((e.pos, e.anchor), (end, Some(at)));
     let e = edit_chips(&draft, e.pos, e.anchor, &Press::of("right").unwrap()).unwrap();
@@ -579,6 +591,17 @@ fn image_paths_and_drops() {
     assert_eq!(rest, "still here\nand /var/nope.png stays");
     assert!(is_drop(&escaped, look));
     assert!(!is_drop("just words", look));
+    // Only a picture's name, no such file here: the clipboard is asked.
+    for (paste, want) in [
+        ("Screenshot 2026-11-23 at 10.19.02.png".to_string(), true),
+        ("/Users/other/Desktop/shot.jpg\n".to_string(), true),
+        (escaped.clone(), false), // it's here: a drop
+        ("see shot.png\nand more".to_string(), false),
+        ("notes.txt".to_string(), false),
+        (String::new(), false),
+    ] {
+        assert_eq!(names_far_image(&paste, look), want, "{paste:?}");
+    }
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

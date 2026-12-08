@@ -21,9 +21,8 @@
 //! the branches the rewind sheet reads :100-105), compactsheet.go:256
 //! (carry's CompactedIfUnchanged), forksheet.go:350-414 (start's config
 //! and host.Spawn), handoff.go:80-95 (the hand-off's host.Spawn),
-//! ollama.Keep and DecisionModels (#compact's pruner), room.go:177-200
-//! (a room set up: each member's configAs and UseAgent, room.Create and
-//! room.Start) and the client's DismissDecisions,
+//! ollama.Keep and DecisionModels (#compact's pruner) and the client's
+//! DismissDecisions,
 //! SetWithout and Ask; a control request's Reply and the context's count
 //! as the UI takes them (rushmode.go applyHostLine).
 
@@ -36,8 +35,6 @@ use rush_core::agent::Agent;
 use rush_core::event::{Commands, Event};
 use rush_host::lines::{Decoder, Line};
 use rush_host::{Client, Config};
-use rush_room::room::Room;
-use rush_state::json::RawJson;
 use rush_ui::screens::list_extras::away::{Away, Held};
 use rush_ui::screens::session_cards::Mode;
 use rush_ui::screens::session_cards::fork::Fork;
@@ -430,6 +427,11 @@ impl Hosts for RushHosts {
         rush_host::client::restart_agent(id, text).map_err(|e| e.to_string())
     }
 
+    fn rehost(&self, id: &str) -> Result<rush_host::upgrade::Rehost, String> {
+        // Rust-only: the in-place move, for the session and its tree.
+        rush_host::upgrade::ask_tree(id, "the view")
+    }
+
     fn stop(&self, id: &str) -> Result<(), String> {
         // Gone already: stopped (machinecare.go:105-109).
         let Ok(c) = Client::dial(id) else {
@@ -511,10 +513,9 @@ impl Hosts for RushHosts {
     }
 
     fn answer_spawn(&self, id: &str, request: &str, allow: bool, why: &str) -> Result<(), String> {
-        // As answer_agent does (rush_host::subtool::SubAgents::answer),
-        // for the user, from the parent's session. One no longer asked
-        // was answered already, here or by its caller: whoever answers
-        // first wins, and there's nothing to say (Rust-only).
+        // For the user, from the parent's session. One no longer asked
+        // was answered already, here or in its own session: whoever
+        // answers first wins, and there's nothing to say (Rust-only).
         if !still_asks(id, request) {
             return Ok(());
         }
@@ -685,20 +686,6 @@ impl Hosts for RushHosts {
         rush_ollama::shared(&self.reg)
             .decision_models()
             .map_err(|e| e.to_string())
-    }
-
-    fn room_member(&self, s: &Start) -> Result<RawJson, String> {
-        let mut cfg = start_config(s);
-        cfg.use_agent(&self.reg, &s.kind)?;
-        RawJson::from_value(&cfg).map_err(|e| e.to_string())
-    }
-
-    fn open_room(&self, r: Room) -> Result<Room, String> {
-        let rooms = rush_room::Rooms::new();
-        let r = rooms.create(r, || rush_host::new_session_id().1)?;
-        let exe = rush_sys::selfexe::path().map_err(|e| e.to_string())?;
-        rooms.start(&exe, &r.id)?;
-        Ok(r)
     }
 }
 
@@ -876,9 +863,13 @@ fn hosted_runs<I: std::borrow::Borrow<rush_host::Info>>(
     let mut out = Vec::new();
     for i in infos {
         let i: &rush_host::Info = i.borrow();
-        let by = |k: &str| i.meta.get(k).map(String::as_str) == Some(parent);
-        let beside = !by("spawnedBy") && by("startedFrom");
-        if !by("spawnedBy") && !beside {
+        let meta = |k: &str| i.meta.get(k).map(String::as_str);
+        // Started beside it is so whatever else its Meta says: `rush
+        // session start --meta startedFrom=…` from its shell says
+        // spawnedBy too.
+        let beside = meta("startedFrom") == Some(parent);
+        let sub = rush_core::agent::subagent_of(meta("spawnedBy"), meta("startedFrom"));
+        if sub != Some(parent) && !beside {
             continue;
         }
         let live = rush_ui::screens::list_extras::spawns::hosted_live(&i.state);
@@ -916,15 +907,21 @@ fn hosted_runs<I: std::borrow::Borrow<rush_host::Info>>(
         else {
             continue;
         };
-        let name = reg
-            .get(k.as_str())
-            .map_or_else(|| k.0.clone(), |a| a.name());
+        // A tier's run by the model it ran on ("top · astra"), Rust-only.
+        let name = match i.meta.get("spawnLabel").filter(|l| !l.is_empty()) {
+            Some(l) => l.clone(),
+            None => reg
+                .get(k.as_str())
+                .map_or_else(|| k.0.clone(), |a| a.name()),
+        };
         out.push(Spawned {
             id: i.id.clone(),
             step: i.meta.get("spawnStep").cloned().unwrap_or_default(),
             kind: k.0.clone(),
             name,
             prompt: cfg.prompt,
+            title: i.name.clone(),
+            detail: i.detail.clone(),
             model: if cfg.model.is_empty() {
                 i.model.clone()
             } else {
@@ -1031,28 +1028,87 @@ fn nested_asks<I: std::borrow::Borrow<rush_host::Info>>(
 
 /// Where a hosted run's agent writes session sid, and the profile it's
 /// under: where its agent keeps sessions, else where its own list has it
-/// (spawns.go:266 hostedSession).
+/// (spawns.go:266 hostedSession). A provider in another's harness (GLM in
+/// Claude Code) writes where its harness would, in its own folder: the
+/// harness says where (Rust-only).
 fn hosted_transcript(reg: &Registry, k: &str, cfg: &Config, sid: &str) -> Option<(String, String)> {
     let mut t = reg.transcript_path(k, &cfg.account, &cfg.cwd, sid);
     if t.is_empty() && reg.reads_as_claude(k) {
         t = reg.transcript_path(rush_core::adapter::LEGACY_KIND, &cfg.account, &cfg.cwd, sid);
     }
+    let h = reg.harness_of(k);
+    if t.is_empty() && h.as_str() != k {
+        t = reg.transcript_path(h.as_str(), &cfg.account, &cfg.cwd, sid);
+    }
     if !t.is_empty() {
         return Some((t, cfg.account.name.clone()));
     }
-    let a = reg.get(k)?;
-    let d = a.discoverer()?;
-    let mut profiles = vec![cfg.account.clone()];
-    profiles.extend(reg.profiles_of(&a));
-    for p in &profiles {
-        for f in d.live(p).into_iter().chain(d.past(p)) {
-            if f.id == sid && !f.transcript.is_empty() {
-                return Some((f.transcript, f.profile.name));
+    // Looked for in its agent's own list: every session of every profile
+    // read to find one, which for Codex is seven days' folders listed and
+    // each file asked about. A session's file doesn't move, so what was
+    // found is kept, and one not found isn't looked for again for a few
+    // seconds (Rust-only: asked every 2 s for each hosted child, this was
+    // 41% of a core in a sample of a machine with a few Codex children).
+    let key = (k.to_string(), cfg.account.name.clone(), sid.to_string());
+    {
+        let mut found = FOUND.lock().unwrap_or_else(|e| e.into_inner());
+        match found.get(&key) {
+            Some(Found::At(t, p)) if std::path::Path::new(t).exists() => {
+                return Some((t.clone(), p.clone()));
             }
+            Some(Found::Nowhere(at)) if at.elapsed() < LOOK_AGAIN => return None,
+            _ => {}
+        }
+        if found.len() >= FOUND_MAX {
+            found.clear();
         }
     }
-    None
+    let look = || {
+        let a = reg.get(k)?;
+        let d = a.discoverer()?;
+        let mut profiles = vec![cfg.account.clone()];
+        profiles.extend(reg.profiles_of(&a));
+        for p in &profiles {
+            for f in d.live(p).into_iter().chain(d.past(p)) {
+                if f.id == sid && !f.transcript.is_empty() {
+                    return Some((f.transcript, f.profile.name));
+                }
+            }
+        }
+        None
+    };
+    let got: Option<(String, String)> = look();
+    let kept = match &got {
+        Some((t, p)) => Found::At(t.clone(), p.clone()),
+        None => Found::Nowhere(std::time::Instant::now()),
+    };
+    FOUND
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, kept);
+    got
 }
+
+/// Where hosted_transcript found a session in its agent's list, or when it
+/// last found it nowhere.
+enum Found {
+    At(String, String),
+    Nowhere(std::time::Instant),
+}
+
+/// By agent kind, account and session id.
+static FOUND: std::sync::LazyLock<std::sync::Mutex<FoundBy>> =
+    std::sync::LazyLock::new(Default::default);
+
+type FoundBy = std::collections::HashMap<(String, String, String), Found>;
+
+/// How long a session found nowhere isn't looked for again: one just
+/// started has no file for a moment.
+const LOOK_AGAIN: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// More kept than this and all are forgotten: a day's hosted children are
+/// tens.
+const FOUND_MAX: usize = 4096;
 
 /// Ends a's process the agent's own way, keeping its conversation; a rush
 /// session stops with the agents it spawned (stopOutside, outside.go:19-22,

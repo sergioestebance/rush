@@ -1853,9 +1853,11 @@ fn catalog_clicks_move_the_keys_between_the_panes() {
     assert_eq!(dialog(&m).cursor, row, "the same row of the detail");
 }
 
-/// Keys › Commands lists rush's # commands as Go's fleetCommands, 49 of
-/// them in its order, and Rust's #reincarnate (50), and none of the aliases that stand for one
-/// (keybind.go:32-39; sweep 3 P3-10).
+/// Keys › Commands lists rush's # commands as Go's fleetCommands, in
+/// its order without #room, #discuss, #intervene and #broadcast (gone
+/// with rooms: Rust-only), and Rust's #reincarnate and #rehost (47), and
+/// none of the aliases that stand for one (keybind.go:32-39; sweep 3
+/// P3-10).
 #[test]
 fn keys_lists_the_commands_without_their_aliases() {
     let (mut m, _d) = model(140, 50);
@@ -1866,7 +1868,7 @@ fn keys_lists_the_commands_without_their_aliases() {
         .into_iter()
         .filter_map(|a| a.id.strip_prefix("command:"))
         .collect();
-    assert_eq!(names.len(), 50, "{names:?}");
+    assert_eq!(names.len(), 47, "{names:?}");
     assert_eq!(names[..3], ["expand", "collapse", "model"]);
     for alias in ["preset", "profile", "agent", "net", "afk"] {
         assert!(!names.contains(&alias), "{alias}");
@@ -2049,9 +2051,12 @@ fn usage_gathers_the_rules() {
         ("  after", "3 in a row"),
         ("Trim command output", "on"),
         ("  longer than", "600 lines"),
+        ("  or more than", "16 KB"),
         ("Shrink images agents read", "on"),
         ("  images cost at most", "1,568 tokens"),
         ("  contact sheet after", "8 images"),
+        ("Stop messaging full subagents", "150k tokens"),
+        ("Subagents that name no model", "Sonnet"),
         ("Hand over near the end of context", "off"),
         ("Cheaper model for routine subagents", "off"),
         ("Pace guard", "off"),
@@ -2121,4 +2126,5 @@ fn usage_gathers_the_rules() {
     set_settings_page(&mut m, PAGE_USAGE);
     assert_eq!(at(&m, "  after").1.shown(), "5 in a row");
     assert!(rows(&m).iter().all(|(l, _)| l != "  longer than"));
+    assert!(rows(&m).iter().all(|(l, _)| l != "  or more than"));
 }

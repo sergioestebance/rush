@@ -48,7 +48,7 @@ rush started because Claude Code's own view needed about 330 MB to show me one s
 Type and press enter: that's a new agent. Everything else hangs off the same box.
 
 - `/` is the agent's: its commands and skills, with Claude Code's own (`/context`, `/rewind`, `/fork`, `/btw`) drawn properly.
-- `#` is rush's: `#new`, `#use`, `#fork`, `#remember`, `#discuss` and plenty more, each completing as you type.
+- `#` is rush's: `#new`, `#use`, `#fork`, `#remember`, `#land` and plenty more, each completing as you type.
 - `!` runs a shell command of your own, right there in the conversation, without waiting for the agent or interrupting it.
 - `@` tags another agent or a file.
 - `ctrl+k` goes anywhere: an agent, a view, turn `#12`, or a search across every transcript you've got (`in:name`, `is:failed`, `file:x`).
@@ -66,6 +66,8 @@ Every command in the box gets its own line with a tick and how long it took, the
 
 When it's done, short output goes back to the agent by itself. Longer output waits for you: `→ send` hands over the last 80 lines, `✎ draft` drops it in your message to trim first, and `≈ summary` has a quick model boil it down to what passed, what failed and where. Runs live in a process of their own too, so quitting rush mid-deploy doesn't kill the deploy.
 
+`sudo` needs a terminal, which a box doesn't have unless you give it one: Settings › General › Commands you run can run boxes and `!` commands in a terminal of their own, show a masked password field when a command asks for one (what you type goes to the command and nowhere else), and on a Mac turn on Touch ID for `sudo` through macOS's own admin dialog. All three are off until you turn them on.
+
 The agent's own commands get the same treatment: they read as what they do, a long chain says which step it's on, and `k` cuts loose the one that's hung.
 
 ## Agents that draw
@@ -77,15 +79,14 @@ Agents in rush get more than a stream of markdown to talk to you with.
 - **Drawings.** Diagrams, layouts and trees in a frame of their own, full width, never wrapped, copyable whole.
 - **Needs you.** The bit of a finished turn that's actually waiting on you gets a section of its own, so you don't have to dig the question out of four paragraphs.
 
-## Five ways to read a conversation
+## Four ways to read a conversation
 
-One conversation, five questions. `alt+s` flips between them.
+One conversation, four questions. `alt+s` flips between them.
 
 - **Normal**: everything. Steps fold away, code's highlighted, a failed step shows the line that says why.
 - **Chat**: what did we say? Your messages and the agent's words in bubbles, no steps.
 - **Code**: what did it change? Each turn's diffs, and every test, build and lint it ran with its result (and "→ passed next run" when it was fixed later).
-- **Catch-up**: what happened while I was away? One card for everything since you last looked: what needs you, what's done, what changed, what's still going.
-- **Trail**: where did the time go? Every step on a time axis, the slow one marked, and the turn split into thinking, tools and waiting on you.
+- **Orchestrator**: who's doing what? For a session running other agents: what you and it said, and a board of every agent it started, at work first, each with the last word on it.
 
 Around them sit **Changes** (every file the session touched, which turn wrote each hunk, your review marks), **Subagents** (every run and workflow, with its own conversation a click away), the **queue** (messages sent mid-turn, to edit, reorder, merge or send now) and **Memory**.
 
@@ -102,7 +103,6 @@ Around them sit **Changes** (every file the session touched, which turn wrote ea
 - **Every key moves.** Settings › Keys rebinds anything, chords included, and every `#` command can have a key of its own.
 - **Drafts never die.** `ctrl+p` stashes what you've typed, `ctrl+r` brings back anything you stashed, sent or cleared, across restarts.
 - **The guide** (`alt+/`) is a fast model floating over everything that can see your sessions. Ask "what's next?" and it opens the one that needs you.
-- **Rooms.** `#discuss` puts a panel of fresh agents on the open chat to argue it out, and the verdict comes back as a card to send on. `#intervene` gets two agents to work out why one's stuck.
 - **Spend less.** rush keeps an idle session's prompt cache warm for about a tenth of its price, refuses an agent re-reading a file that hasn't changed, and the runaway guard stops a busy afternoon spending a week's limit.
 - **Memory.** `#remember <what>` writes a note with a cheap model and asks before keeping it. The Memory view shows how often each note is actually opened, and a review finds the stale ones.
 - **Pull requests.** `rush pr follow 1234` gives an agent what's left before merge, in order, then wakes it only with news it can act on: a failed check with its log, a trusted review finding, a conflict. Comments from outside the repo never reach it. `rush watch pr` waits on checks without polling GitHub.
@@ -158,6 +158,7 @@ echo 'next message' | rush session send <id>
 echo 'Coffee' | rush session answer <id>
 rush session watch <id> --json --until-idle
 rush open <id> --hosted
+rush open <id> --hosted --bare   # only its conversation, box and agents, for a small pane
 ```
 
 The format is in the [guide](docs/guide.md#embedding-rush).

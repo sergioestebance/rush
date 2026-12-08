@@ -296,9 +296,361 @@ fn rust_things() {
         "SCCACHE_DIR" => Some(none.clone()),
         _ => None,
     };
-    let ids: Vec<String> = kits::rust_things_with(&env, &[])
+    let ids: Vec<String> = kits::rust_things_with(&env, &[], &[])
         .into_iter()
         .map(|t| t.id)
         .collect();
     assert_eq!(ids, ["crates", "cargo-git"]);
+}
+
+// rust-clean finds sccache's caches beyond its own: the SCCACHE_DIR a
+// project's .cargo/config.toml sets in [env] (relative to the project
+// when it says so), an .envrc's, and a folder in the cache folder named
+// for sccache that nothing on disk names; each once, each a folder.
+#[test]
+fn sccache_where_projects_put_it() {
+    let home = tempfile::tempdir().unwrap();
+    let h = home.path().to_string_lossy().into_owned();
+    let p = |s: &str| format!("{h}/{s}");
+    for d in [
+        "own",
+        "Library/Caches/proj-sccache",
+        "Library/Caches/unrelated",
+        "repo/.git",
+        "repo/.cargo",
+        "repo/cache/sc",
+        "repo/crates/app",
+        "envsc",
+    ] {
+        std::fs::create_dir_all(p(d)).unwrap();
+    }
+    std::fs::write(
+        p("repo/.cargo/config.toml"),
+        "[env]\nSCCACHE_DIR = { value = \"cache/sc\", relative = true }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        p("repo/.envrc"),
+        "export SCCACHE_DIR=\"$HOME/envsc\"\nexport SCCACHE_DIR=\"$HOME/gone\"\n",
+    )
+    .unwrap();
+    let own = p("own");
+    let env = |k: &str| match k {
+        "HOME" => Some(h.clone()),
+        "SCCACHE_DIR" => Some(own.clone()),
+        _ => None,
+    };
+    let seen = [Session {
+        id: "a".into(),
+        cwd: p("repo/crates/app"),
+        state: "idle".into(),
+    }];
+    assert_eq!(
+        kits::sccache_dirs(&env, &seen),
+        [
+            p("own"),
+            p("repo/cache/sc"),
+            p("Library/Caches/proj-sccache")
+        ],
+        "the .envrc's last SCCACHE_DIR is gone, so it isn't listed"
+    );
+    std::fs::create_dir_all(p("gone")).unwrap();
+    assert_eq!(
+        kits::sccache_dirs(&env, &seen),
+        [
+            p("own"),
+            p("repo/cache/sc"),
+            p("gone"),
+            p("Library/Caches/proj-sccache")
+        ]
+    );
+    let titles: Vec<String> = kits::rust_things_with(&env, &seen, &[])
+        .into_iter()
+        .filter(|t| t.id.starts_with("sccache"))
+        .map(|t| t.title)
+        .collect();
+    assert_eq!(
+        titles,
+        [
+            "sccache cache",
+            "sccache cache in sc",
+            "sccache cache in gone",
+            "sccache cache in proj-sccache"
+        ]
+    );
+}
+
+// The clean-ups run with your tools on PATH, after what it had, each once:
+// lsof's /usr/sbin, and kache's ~/.cargo/bin.
+#[test]
+fn user_path_finds_tools() {
+    assert_eq!(
+        user_path("/Users/me", "/usr/bin:/bin"),
+        "/usr/bin:/bin:/usr/sbin:/sbin:/Users/me/.cargo/bin:/Users/me/go/bin:/Users/me/.bun/bin:/Users/me/.local/bin:/opt/homebrew/bin:/usr/local/bin"
+    );
+    assert_eq!(
+        user_path("/h", "/opt/homebrew/bin:/usr/bin"),
+        "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin:/h/.cargo/bin:/h/go/bin:/h/.bun/bin:/h/.local/bin:/usr/local/bin"
+    );
+}
+
+// ---- disk.candidates: what the kits report to the disk engine ----
+
+/// A folder at p with a file of n bytes in it.
+fn folder_with(p: &std::path::Path, n: usize) {
+    std::fs::create_dir_all(p).unwrap();
+    std::fs::write(p.join("f"), vec![1u8; n]).unwrap();
+}
+
+// A folder's sizes in one walk: on disk counts each file once however
+// many links it has there; freeable counts only files with no other link;
+// newest is the latest change in it.
+#[test]
+fn sizes_count_each_file_once() {
+    let d = tempfile::tempdir().unwrap();
+    let base = d.path();
+    folder_with(&base.join("own"), 64 << 10);
+    let own = sizes(&base.join("own"));
+    assert!(
+        own.on_disk >= 64 << 10 && own.freeable >= 64 << 10,
+        "{own:?}"
+    );
+    assert!(own.newest.is_some());
+    // Two links to one file, both inside: once on disk, never freeable.
+    folder_with(&base.join("twice"), 64 << 10);
+    std::fs::hard_link(base.join("twice/f"), base.join("twice/g")).unwrap();
+    let twice = sizes(&base.join("twice"));
+    let file = sizes(&base.join("twice/f"));
+    for (name, got, want) in [
+        ("a linked file frees nothing", twice.freeable, 0),
+        ("nor does it alone", file.freeable, 0),
+    ] {
+        assert_eq!(got, want, "{name}");
+    }
+    assert!(twice.on_disk < 2 * (64 << 10), "{twice:?}: counted twice");
+    // A link to a folder outside isn't followed.
+    std::fs::create_dir_all(base.join("linky")).unwrap();
+    std::os::unix::fs::symlink(base.join("own"), base.join("linky/to-own")).unwrap();
+    assert!(sizes(&base.join("linky")).on_disk < 64 << 10);
+    assert_eq!(sizes(&base.join("gone")), Sizes::default());
+}
+
+// The folders a built-in cache-dir rule names are the engine's own: a kit
+// leaves them, and anything in them, out of its candidates.
+#[test]
+fn engine_finds_its_own_caches() {
+    for (path, want) in [
+        ("/h/Library/Caches/go-build", true),
+        ("/h/Library/Caches/go-build/ab", true),
+        ("/h/Library/Caches/golangci-lint", true),
+        ("/h/.cache/uv", true),
+        ("/h/Library/Caches/go-builds", false),
+        ("/h/Library/Caches/gopls", false),
+        ("/h/.cargo/registry/cache", false),
+        ("/elsewhere/go-build", false),
+    ] {
+        assert_eq!(engine_finds(path, "/h"), want, "{path}");
+        assert_eq!(engine_finds(path, "/h/"), want, "{path}, home with a slash");
+    }
+    assert!(
+        !engine_finds("/Library/Caches/go-build", ""),
+        "no home, no ~"
+    );
+}
+
+// A kit's disk.candidates answer: each thing with a kind and an absolute
+// path, with its sizes and facts; not what has no kind (branches, git's
+// objects, targets and worktrees, which the engine finds itself), no
+// path, or a path the engine's own cache rules find. Nothing is removed.
+#[test]
+fn candidates_answered() {
+    let home = tempfile::tempdir().unwrap();
+    let h = home.path().to_string_lossy().into_owned();
+    let p = |s: &str| format!("{h}/{s}");
+    let mut gopls = Thing::new("gopls", "gopls cache", "deletes it", noop())
+        .at(p("Library/Caches/gopls"))
+        .kind(kits::KIND_GO_GOPLS_CACHE);
+    gopls.size = 4096;
+    gopls.freeable = 1024;
+    gopls.mtime = Some(1_700_000_000_000);
+    let nm = Thing::new("nm:/w", "node_modules in w", "deletes it", noop())
+        .at(p("w/node_modules"))
+        .kind(kits::KIND_JS_NODE_MODULES)
+        .of_session("s1")
+        .within(p("w"));
+    let things = vec![
+        gopls,
+        nm,
+        // The engine's own: Go's build cache where it looks.
+        Thing::new("gocache", "Go build cache", "", noop())
+            .at(p("Library/Caches/go-build"))
+            .kind(kits::KIND_GO_BUILD_CACHE),
+        // No kind: a target, branches.
+        Thing::new("target:/w", "target in w", "", noop()).at(p("w/target")),
+        Thing::new("merged:r", "r: branches", "", noop()).meta("2 branches"),
+        // Not absolute, or no path.
+        Thing::new("x", "x", "", noop())
+            .at("rel/x")
+            .kind(kits::KIND_RUST_SCCACHE),
+        Thing::new("y", "y", "", noop()).kind(kits::KIND_RUST_SCCACHE),
+    ];
+    let got = candidates(&things, &h);
+    assert_eq!(
+        got.candidates,
+        [
+            DiskCandidate {
+                path: p("Library/Caches/gopls"),
+                kind: "go.gopls-cache".into(),
+                why: "gopls cache".into(),
+                bytes_on_disk: 4096,
+                bytes_freeable: 1024,
+                facts: DiskFacts {
+                    mtime: Some(1_700_000_000_000),
+                    ..DiskFacts::default()
+                },
+            },
+            DiskCandidate {
+                path: p("w/node_modules"),
+                kind: "js.node-modules".into(),
+                why: "node_modules in w".into(),
+                facts: DiskFacts {
+                    session: "s1".into(),
+                    worktree: p("w"),
+                    ..DiskFacts::default()
+                },
+                ..DiskCandidate::default()
+            },
+        ]
+    );
+    // The engine takes every one in as the kit's, of the kind it said.
+    let back =
+        rush_fleet::disk::from_answer("go-clean", &serde_json::to_value(&got).unwrap()).unwrap();
+    assert_eq!(
+        back.iter().map(|c| c.kind.as_str()).collect::<Vec<_>>(),
+        ["go.gopls-cache", "js.node-modules"]
+    );
+    assert!(back.iter().all(|c| c.plugin == "go-clean"));
+}
+
+// rust-clean's folders each carry their kind, sized as measured; its
+// targets carry none (the engine finds those), and a removal picked goes
+// through the engine's apply, which refuses what isn't absolute.
+#[test]
+fn rust_kinds() {
+    let home = tempfile::tempdir().unwrap();
+    for d in ["registry/cache", "registry/src", "git", "sc", "shared"] {
+        folder_with(&home.path().join(d), 4096);
+    }
+    let h = home.path().to_string_lossy().into_owned();
+    let sc = format!("{h}/sc");
+    let shared = format!("{h}/shared");
+    let env = |k: &str| match k {
+        "CARGO_HOME" => Some(h.clone()),
+        "HOME" => Some(h.clone()),
+        "SCCACHE_DIR" => Some(sc.clone()),
+        "CARGO_TARGET_DIR" => Some(shared.clone()),
+        _ => None,
+    };
+    let kinds: Vec<(String, String)> = kits::rust_things_with(&env, &[], &[])
+        .into_iter()
+        .map(|t| (t.id, t.kind))
+        .collect();
+    let want: Vec<(String, String)> = [
+        ("crates", "rust.registry-cache"),
+        ("crates-src", "rust.registry-src"),
+        ("cargo-git", "rust.git-deps"),
+        ("sccache", "rust.sccache"),
+        ("target-dir", "rust.shared-target"),
+    ]
+    .iter()
+    .map(|(a, b)| (a.to_string(), b.to_string()))
+    .collect();
+    assert_eq!(kinds, want);
+    let ctx = Ctx::background();
+    let got = removed("relative/node_modules", kits::KIND_JS_NODE_MODULES)(&ctx);
+    assert_eq!(
+        got,
+        Err("won't delete relative/node_modules: not an absolute path".into())
+    );
+}
+
+// Nothing in the clean-ups deletes on its own any more: no kit has an
+// auto-clean setting, each answers disk.candidates for the engine, and no
+// code of theirs removes a file or folder but through the engine's apply.
+#[test]
+fn nothing_deletes_on_its_own() {
+    for k in [
+        kits::go_kit(),
+        kits::rust_kit(),
+        kits::js_kit(),
+        kits::git_kit(),
+    ] {
+        let m = k.manifest();
+        assert!(
+            m.settings.iter().all(|s| s.key != "auto-clean"),
+            "{}: {:?}",
+            k.name,
+            m.settings
+        );
+        assert!(
+            m.provides.iter().any(|s| s == SERVICE_DISK_CANDIDATES)
+                && m.provides.iter().any(|s| s == SERVICE_CLEANUP_REPORT),
+            "{}: {:?}",
+            k.name,
+            m.provides
+        );
+    }
+    for (file, src) in [
+        ("mod.rs", include_str!("mod.rs")),
+        ("kits.rs", include_str!("kits.rs")),
+        ("reap.rs", include_str!("reap.rs")),
+        ("fleet.rs", include_str!("fleet.rs")),
+    ] {
+        for word in [
+            "remove_dir_all",
+            "remove_file",
+            "\"auto-clean\"",
+            "LOW_EVERY",
+        ] {
+            assert!(!src.contains(word), "{file} has {word}");
+        }
+        assert!(
+            !src.contains("\"worktree\", \"remove\""),
+            "{file} removes worktrees itself"
+        );
+    }
+}
+
+// A measure a new session asks for walks only folders not sized yet;
+// those it has keep their sizes until the next full measure.
+#[test]
+fn size_things_walks_only_folders_not_sized() {
+    let thing = |p: &str| Thing::new(p, p, "", Arc::new(|_: &Ctx| Ok(String::new()))).at(p);
+    let mut prev = vec![thing("/old")];
+    (prev[0].size, prev[0].freeable, prev[0].mtime) = (7, 5, Some(3));
+    let walked = std::cell::RefCell::new(Vec::new());
+    let mut measure = |p: &std::path::Path| {
+        walked.borrow_mut().push(p.to_string_lossy().into_owned());
+        Sizes {
+            on_disk: 11,
+            freeable: 9,
+            newest: Some(1),
+        }
+    };
+    let mut things = vec![
+        thing("/old"),
+        thing("/new"),
+        Thing::new("b", "b", "", Arc::new(|_: &Ctx| Ok(String::new()))),
+    ];
+    size_things(&mut things, &prev, &mut measure);
+    assert_eq!(*walked.borrow(), ["/new"]);
+    let got: Vec<_> = things
+        .iter()
+        .map(|t| (t.size, t.freeable, t.mtime))
+        .collect();
+    assert_eq!(got, [(7, 5, Some(3)), (11, 9, Some(1)), (0, 0, None)]);
+
+    walked.borrow_mut().clear();
+    size_things(&mut things, &[], &mut measure);
+    assert_eq!(*walked.borrow(), ["/old", "/new"]);
 }

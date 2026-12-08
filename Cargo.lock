@@ -1300,6 +1300,7 @@ dependencies = [
  "rush-core",
  "rush-efficiency",
  "rush-events",
+ "rush-fleet",
  "rush-gh",
  "rush-plugin",
  "rush-plugind",
@@ -1309,6 +1310,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "toml",
  "webp",
 ]
 
@@ -1340,6 +1342,7 @@ name = "rush-codex"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "criterion",
  "libc",
  "memchr",
  "regex",
@@ -1353,6 +1356,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "toml",
+ "ureq",
 ]
 
 [[package]]
@@ -1524,6 +1528,7 @@ dependencies = [
  "flate2",
  "libc",
  "regex",
+ "rush-acp",
  "rush-bundled",
  "rush-claude",
  "rush-convo",
@@ -1534,6 +1539,7 @@ dependencies = [
  "rush-gate",
  "rush-net",
  "rush-plugin",
+ "rush-providers",
  "rush-remind",
  "rush-room",
  "rush-state",
@@ -1750,6 +1756,7 @@ dependencies = [
  "rush-events",
  "rush-host",
  "rush-plugin",
+ "rush-room",
  "rush-state",
  "rush-sys",
  "rush-testenv",
@@ -1769,7 +1776,6 @@ dependencies = [
  "rush-core",
  "rush-events",
  "rush-state",
- "rush-sys",
  "rush-testenv",
  "serde",
  "serde_json",
@@ -1954,7 +1960,6 @@ dependencies = [
  "rush-ui-projects-machine",
  "rush-ui-session-cards",
  "rush-ui-settings",
- "rush-ui-social",
  "serde_json",
 ]
 
@@ -2058,7 +2063,6 @@ dependencies = [
  "rush-ui-plugin-ui",
  "rush-ui-projects-machine",
  "rush-ui-settings",
- "rush-ui-social",
  "serde_json",
  "tempfile",
 ]
@@ -2133,7 +2137,6 @@ dependencies = [
  "regex",
  "rush-bundled",
  "rush-claude",
- "rush-convo",
  "rush-core",
  "rush-draw",
  "rush-efficiency",

@@ -46,6 +46,7 @@ fn look(k: &str) -> (&'static str, Color) {
             "ollama" => ("◉", Color::Rgb(232, 232, 226)),
             "opencode" => ("▣", Color::Rgb(186, 182, 176)),
             "pi" => ("π", Color::Rgb(230, 190, 120)),
+            "apple" => ("⌘", Color::Rgb(214, 160, 230)),
             _ => return None,
         })
     };
@@ -473,7 +474,11 @@ pub fn pairing_support(k: &str, model: &str, f: Feature) -> Support {
     let r = reg();
     let support = r.feature_of(k, f);
     if r.key_only(k) && matches!(f, Feature::Switch | Feature::SignIn | Feature::Quota) {
-        return Support::NO;
+        // But for a key that draws from a plan whose limits it reads (GLM's).
+        let reads = f == Feature::Quota && r.get(k).is_some_and(|a| a.quota_source().is_some());
+        if !reads {
+            return Support::NO;
+        }
     }
     if f == Feature::Images
         && !model.is_empty()

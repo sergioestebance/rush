@@ -40,7 +40,6 @@ pub mod paint;
 pub mod pastes;
 pub mod plan;
 pub mod predict;
-pub mod rooms;
 pub mod search;
 pub mod sess;
 pub mod session;
@@ -52,6 +51,7 @@ pub mod startdir;
 pub mod style;
 pub mod turnwants;
 pub mod update;
+pub mod usage;
 pub mod worker;
 
 pub use model::Model;

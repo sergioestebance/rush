@@ -576,6 +576,12 @@ pub struct Runs {
     /// The agents rush hosted for the session's shell or its spawn_agent
     /// calls, by the step that ran each (spawns.go's c.spawns).
     pub spawns: HashMap<String, SpawnRun>,
+    /// The sessions rush hosted for it that aren't among its runs, by
+    /// their rush session: those started beside it (start_agent, or
+    /// `rush session start --meta startedFrom=…`), and those no step's
+    /// window holds. Each is kept only for what it asks you, which is a
+    /// card in this session as its runs' asks are (Rust-only).
+    pub askers: HashMap<String, SpawnRun>,
     /// The steps whose agent is looked for by its session, not found yet:
     /// when each was last looked for, and whether it's given up on, looked
     /// for past its command's end (spawnRun.looked, lost).
@@ -621,6 +627,73 @@ pub struct Runs {
     /// Each run's conversation read whole, by id, while Changes was open
     /// (fullSubs); handed to the session as its helpers (setHelpers).
     pub full: HashMap<String, Arc<Session>>,
+    /// Every run was read whole for Changes before [`Runs::evict`] let
+    /// them go: they're read whole again when the session next shows, so
+    /// its Changes (and the header's count of them) are as they were
+    /// (Rust-only; Go never lets fullSubs go).
+    pub full_again: bool,
+}
+
+impl Runs {
+    /// Lets go of what's held of its runs' conversations, read whole or
+    /// read on (Rust-only, evict.rs): the agents rush hosted for it, every
+    /// run read for Changes, the runs read on for their numbers, the
+    /// process table. Their numbers, rows, picks and the run shown whole
+    /// stay; what's let go is read again from the transcripts once the
+    /// session shows (refresh: a run due whole and not held is due at
+    /// once). Not while a read is out, which would bring them back: None
+    /// then, else what was let go, to drop off the UI thread.
+    pub fn evict(&mut self) -> Option<Evicted> {
+        if self.reading {
+            return None;
+        }
+        let Ok(mut r) = self.reader.try_lock() else {
+            return None;
+        };
+        self.full_again |= self.full.keys().any(|id| !id.starts_with(SPAWN_PREFIX));
+        let on: Vec<String> = r
+            .tails
+            .iter()
+            .filter(|(_, f)| matches!(f, Followed::Read(..)))
+            .map(|(id, _)| id.clone())
+            .collect();
+        let read_on: Vec<Followed> = on.iter().filter_map(|id| r.tails.remove(id)).collect();
+        Some(Evicted {
+            full: std::mem::take(&mut self.full),
+            reader_full: std::mem::take(&mut r.full),
+            read_on,
+            table: r.table.take(),
+        })
+    }
+
+    /// Whether [`Runs::evict`] would let anything go.
+    pub fn holds(&self) -> bool {
+        !self.full.is_empty()
+            || self.reader.try_lock().is_ok_and(|r| {
+                !r.full.is_empty()
+                    || r.table.is_some()
+                    || r.tails.values().any(|f| matches!(f, Followed::Read(..)))
+            })
+    }
+}
+
+/// What [`Runs::evict`] let go: dropped where it's handed (a long
+/// conversation is thousands of frees).
+pub struct Evicted {
+    full: HashMap<String, Arc<Session>>,
+    read_on: Vec<Followed>,
+    // Held only to be dropped where it's handed.
+    #[allow(dead_code)]
+    reader_full: HashMap<String, (u64, Ms, Option<ReadOn>)>,
+    #[allow(dead_code)]
+    table: Option<rush_sys::proc::Table>,
+}
+
+impl Evicted {
+    /// How many conversations it holds (each a run's).
+    pub fn conversations(&self) -> usize {
+        self.full.len() + self.read_on.len()
+    }
 }
 
 /// What a read is asked for.
@@ -1167,6 +1240,7 @@ fn sub_runs(subs: &[Subagent]) -> Vec<SubagentRun> {
             kind: sa.typ.clone(),
             description: sa.description.clone(),
             path: sa.path.clone(),
+            finished: false,
         })
         .collect()
 }
@@ -1278,12 +1352,36 @@ pub fn step_state(s: &Session, id: &str) -> (String, bool) {
 }
 
 impl Runs {
+    /// What a spawned agent rush hosts does now, as its host says, for
+    /// run id: Some("") while it works without saying what; None for any
+    /// other run, or one that has stopped. Its session isn't read here
+    /// when it isn't Claude Code's (Rust-only).
+    pub fn hosted_doing(&self, id: &str) -> Option<String> {
+        let r = self.spawns.get(id.strip_prefix(SPAWN_PREFIX)?)?;
+        (!r.hosted.is_empty() && (r.live || !r.detail.is_empty()))
+            .then(|| crate::style::one_line(&r.detail))
+    }
+
     /// Its runs again: those listed, the spawned agents found, and those
     /// only a task says.
     pub fn rebuild(&mut self, s: &Session, claude: bool) {
         let title = |step: &str| spawn_title(s, step);
-        let mut subs = self.listed.clone();
-        subs.extend(spawn_subs(&self.spawns, &title));
+        let spawned = spawn_subs(&self.spawns, &title);
+        // A call of its own another model answered (rush-claude's
+        // others.rs): the model's run, rush hosts, is the call's run, not
+        // Claude Code's stand-in for it (Rust-only).
+        let calls: HashSet<String> = spawned
+            .iter()
+            .map(|sa| sa.tool_use_id.clone())
+            .filter(|c| !c.is_empty())
+            .collect();
+        let mut subs: Vec<Subagent> = self
+            .listed
+            .iter()
+            .filter(|sa| sa.tool_use_id.is_empty() || !calls.contains(&sa.tool_use_id))
+            .cloned()
+            .collect();
+        subs.extend(spawned);
         self.subs = with_job_subs(s, subs, claude);
     }
 
@@ -1318,56 +1416,98 @@ impl Runs {
                 r.answered.clear();
             }
         }
+        self.askers.retain(|id, r| {
+            if !seen.contains(id) {
+                r.missed = r.missed.saturating_add(1);
+            }
+            r.missed < crate::spawns::MISSED_GONE
+        });
         for h in found {
             if h.beside {
+                self.ask_only(h);
                 continue;
             }
             if let Some(r) = self.spawns.get_mut(&h.id) {
                 r.missed = 0;
                 r.live = h.live;
                 r.ended = h.ended;
+                r.title = h.title;
+                r.detail = h.detail;
                 r.take_asks(h.needs, h.asking);
                 continue;
             }
             if self.host_none.contains(&h.id) || h.transcript.is_empty() {
+                self.ask_only(h);
                 continue;
             }
             let mut step = h.step.clone();
             if step.is_empty() || s.step_by_call(&step).is_none() {
                 if !step.is_empty() && s.partial {
-                    continue; // further back than read so far
+                    self.ask_only(h); // further back than read so far
+                    continue;
                 }
                 let wins = wins.get_or_insert_with(|| windows(s, now, SPAWN_GRACE));
                 step = claim(wins, &h.kind, &h.prompt, h.born, false).to_string();
             }
             if step.is_empty() {
                 // Begun outside every window, it stays so.
-                self.host_none.insert(h.id);
+                self.host_none.insert(h.id.clone());
+                self.ask_only(h);
                 continue;
             }
+            // A run now, what it asks is its run's; what was answered of
+            // it as an asker stays answered.
+            let answered = self
+                .askers
+                .remove(&h.id)
+                .map(|a| a.answered)
+                .unwrap_or_default();
             let row = spawn_row(&h.profile, &h.session_id);
             links.extend(row.clone());
-            self.spawns.insert(
-                h.id.clone(),
-                SpawnRun {
-                    step,
-                    kind: h.kind,
-                    name: h.name,
-                    prompt: h.prompt,
-                    model: h.model,
-                    path: h.transcript,
-                    born: h.born,
-                    hosted: h.id,
-                    live: h.live,
-                    ended: h.ended,
-                    needs: h.needs,
-                    asking: h.asking,
-                    row: row.unwrap_or_default(),
-                    ..SpawnRun::default()
-                },
-            );
+            let mut r = SpawnRun {
+                step,
+                kind: h.kind,
+                name: h.name,
+                prompt: h.prompt,
+                model: h.model,
+                path: h.transcript,
+                born: h.born,
+                hosted: h.id.clone(),
+                live: h.live,
+                title: h.title,
+                detail: h.detail,
+                ended: h.ended,
+                answered,
+                row: row.unwrap_or_default(),
+                ..SpawnRun::default()
+            };
+            r.take_asks(h.needs, h.asking);
+            self.spawns.insert(h.id, r);
         }
         links
+    }
+
+    /// Keeps what hosted session h, not one of this session's runs, asks
+    /// you, to be its card here: what it's called is its own session's
+    /// name, as its row in the list says, when it has one (Rust-only).
+    fn ask_only(&mut self, h: super::host::Spawned) {
+        let r = self.askers.entry(h.id.clone()).or_default();
+        r.hosted = h.id;
+        r.kind = h.kind;
+        r.name = h.name;
+        r.prompt = if h.title.trim().is_empty() {
+            h.prompt
+        } else {
+            h.title.clone()
+        };
+        r.title = h.title;
+        r.detail = h.detail;
+        r.model = h.model;
+        r.born = h.born;
+        r.live = h.live;
+        r.ended = h.ended;
+        r.missed = 0;
+        r.take_asks(h.needs, h.asking);
     }
 
     /// Takes in the sessions found for the agents its steps ran, each
@@ -1762,7 +1902,7 @@ pub fn refresh(m: &mut Model, key: &str) {
     let mut full = Vec::new();
     for sa in &r.subs {
         let spawn = sa.id.strip_prefix(SPAWN_PREFIX);
-        if sa.path.is_empty() || spawn.is_none() && !r.full_want {
+        if sa.path.is_empty() || spawn.is_none() && !r.full_want && !r.full_again {
             continue;
         }
         // Another agent's own session is read back by its adapter.
@@ -2084,7 +2224,12 @@ pub fn refresh(m: &mut Model, key: &str) {
     let mut spawned = None;
     // An agent it hosted still at work may come to ask you something
     // with the session idle: its ask is the session's card (Rust-only).
-    let spawn_live = r.spawns.values().any(|x| x.live && !x.hosted.is_empty());
+    // So may one started beside it, its ask a card here too.
+    let spawn_live = r
+        .spawns
+        .values()
+        .chain(r.askers.values())
+        .any(|x| x.live && !x.hosted.is_empty());
     if rush
         && !host_id.is_empty()
         && (r.hosted_at == 0 || (busy || spawn_live) && now - r.hosted_at >= SPAWN_EVERY)

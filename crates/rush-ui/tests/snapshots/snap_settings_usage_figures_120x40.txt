@@ -1,7 +1,7 @@
      !
     ▄▄▄▄      rush   ● 1 needs you   ✻ 2 working                                                               default
    ▀▀▀▀▀▀      Agents   Projects   Harnesses   Settings                                  0% cpu · – · 37.0G free · 80%
-    RUSH      General   Usage   Keys   Plugins   Updates   Remote   [ ]
+    RUSH      General   Usage   Keys   Plugins   Updates   Remote   Disk   [ ]
    ▀▀▀▀▀▀
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
   What rush does on its own to save tokens and money, and to keep agents in check.
@@ -34,6 +34,6 @@
                                                                             │
   Emeritus handovers · saving ≈39.9M tokens by estimate, ≈$19.95            │
     a1 → b1: 307k → 22k, saved ≈39.9M tokens, ≈$19.95                       │
-    29 of 31 ──────────────────────────────────────────────────────────────────────────────────────────────────────
+    32 of 34 ──────────────────────────────────────────────────────────────────────────────────────────────────────
   ? details  ·  ctrl+↑↓ section  ·  [ ] page  ·  esc back
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────

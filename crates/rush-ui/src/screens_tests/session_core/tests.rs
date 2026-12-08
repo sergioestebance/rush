@@ -55,7 +55,7 @@ impl Adapter for Steer {
     }
 }
 
-/// One that can't: only queue and discuss (and pick a conversation up
+/// One that can't: only queue (and pick a conversation up
 /// again, as moving one to rush mode needs).
 struct Plain;
 
@@ -202,18 +202,18 @@ pub(super) fn screen(m: &mut Model) -> Vec<String> {
 
 // ---- sendmode.go, sendmode_test.go ----
 
-/// ctrl+t goes round queue, guide, stop & send and discuss, each session
+/// ctrl+t goes round queue, guide and stop & send, each session
 /// keeping its own, and the box's border says what enter does
 /// (TestSendModeCycles).
 #[test]
 fn send_mode_cycles() {
     let (mut m, _) = hosted("steer", Vec::new());
     let mut saw = Vec::new();
-    for _ in 0..4 {
+    for _ in 0..3 {
         press(&mut m, "ctrl+t");
         saw.push(super::keys::mode_of(&mut m, KEY).name());
     }
-    assert_eq!(saw.join(","), "guide,stop & send,discuss,queue");
+    assert_eq!(saw.join(","), "guide,stop & send,queue");
     press(&mut m, "ctrl+t");
     assert_eq!(
         flash(&m),
@@ -222,7 +222,10 @@ fn send_mode_cycles() {
     working(&mut m, "go");
     typed(&mut m, "hi");
     let f = screen(&mut m).join("\n");
-    assert!(f.contains("coalescing · ctrl+t stop & send"), "{f}");
+    assert!(
+        f.contains("enter guides it at its next step · ctrl+t to stop & send"),
+        "{f}"
+    );
     // Another session keeps its own.
     assert!(!core(&mut m).send_modes.contains_key("default/other"));
 }
@@ -230,17 +233,9 @@ fn send_mode_cycles() {
 #[test]
 fn send_modes_follow_what_the_agent_can() {
     let reg = registry();
-    let all = [
-        SendMode::Queue,
-        SendMode::Guide,
-        SendMode::Stop,
-        SendMode::Discuss,
-    ];
+    let all = [SendMode::Queue, SendMode::Guide, SendMode::Stop];
     assert_eq!(sendmode::modes(&reg, "steer"), all);
-    assert_eq!(
-        sendmode::modes(&reg, "plain"),
-        [SendMode::Queue, SendMode::Discuss]
-    );
+    assert_eq!(sendmode::modes(&reg, "plain"), [SendMode::Queue]);
     let few = sendmode::modes(&reg, "plain");
     // A pick the agent can't do is queue.
     assert_eq!(
@@ -249,16 +244,13 @@ fn send_modes_follow_what_the_agent_can() {
     );
     assert_eq!(
         sendmode::next_mode(Some(SendMode::Guide), &few),
-        SendMode::Discuss
-    );
-    assert_eq!(sendmode::next_mode(None, &few), SendMode::Discuss);
-    assert_eq!(
-        sendmode::next_mode(Some(SendMode::Discuss), &few),
         SendMode::Queue
     );
+    assert_eq!(sendmode::next_mode(None, &few), SendMode::Queue);
+    assert_eq!(sendmode::next_mode(None, &all), SendMode::Guide);
     assert_eq!(
-        sendmode::cycled(SendMode::Discuss),
-        "enter opens a room on what's typed: its verdict comes back here"
+        sendmode::next_mode(Some(SendMode::Stop), &all),
+        SendMode::Queue
     );
     assert_eq!(
         sendmode::cycled(SendMode::Stop),
@@ -266,71 +258,185 @@ fn send_modes_follow_what_the_agent_can() {
     );
 }
 
-/// boxKeys: what the hint row offers, state by state.
+/// boxKeys: what the hint row offers, state by state: what enter does,
+/// then at most two keys, the most useful now first; esc says what it
+/// does now.
 #[test]
 fn box_keys_table() {
-    let st = |live, working, typed, queued, picked, mode, cleared| BoxState {
-        live,
-        working,
-        typed,
-        queued,
-        picked,
-        mode,
-        cleared,
-    };
     use SendMode::*;
-    let cases: &[(BoxState, &[(&str, &str)])] = &[
-        (st(false, false, false, false, None, Queue, false), &[]),
+    let idle = BoxState::default();
+    let typed = BoxState {
+        typed: true,
+        ..idle
+    };
+    let live = BoxState {
+        live: true,
+        working: true,
+        ways: true,
+        esc_stops: true,
+        ..idle
+    };
+    let on = |b: BoxState| BoxState {
+        aside: "set aside",
+        aside_did: "set aside",
+        ..b
+    };
+    let cases: &[BoxCase] = &[
+        ("empty, idle", idle, &[], "back"),
+        ("typed, idle", typed, &[("enter", "send")], "clear"),
         (
-            st(false, false, true, false, None, Queue, false),
-            &[("enter", "send")],
+            "typed, idle, stash on",
+            on(typed),
+            &[
+                ("enter", "send"),
+                ("ctrl+p", "set aside"),
+                ("ctrl+r", "history"),
+            ],
+            "clear",
         ),
         (
-            st(false, false, false, true, None, Queue, false),
+            "empty, stash on",
+            on(idle),
+            &[("ctrl+r", "history")],
+            "back",
+        ),
+        (
+            "empty, something set aside",
+            on(BoxState {
+                has_aside: true,
+                ..idle
+            }),
+            &[
+                ("ctrl+p", "bring back what you set aside"),
+                ("ctrl+r", "history"),
+            ],
+            "back",
+        ),
+        (
+            "empty, cleared, something set aside",
+            on(BoxState {
+                cleared: true,
+                has_aside: true,
+                ..idle
+            }),
+            &[
+                ("cmd+z or ctrl+/", "bring back what you cleared"),
+                ("ctrl+p", "bring back what you set aside"),
+            ],
+            "back",
+        ),
+        (
+            "empty, cleared",
+            BoxState {
+                cleared: true,
+                ..idle
+            },
+            &[("cmd+z or ctrl+/", "bring back what you cleared")],
+            "back",
+        ),
+        (
+            "empty, queued",
+            BoxState {
+                queued: true,
+                ..idle
+            },
             &[("ctrl+enter", "send the queue now")],
+            "back",
         ),
+        // Working, not hosted: enter queues, esc can't stop it, ctrl+x can.
         (
-            st(false, true, true, false, None, Queue, false),
+            "typed, working",
+            BoxState {
+                working: true,
+                typed: true,
+                ..idle
+            },
             &[
                 ("enter", "queue it"),
                 ("ctrl+enter", "send now"),
                 ("ctrl+x", "stop it"),
             ],
+            "clear",
         ),
         (
-            st(true, true, true, false, Some(Guide), Guide, false),
+            "empty, working",
+            BoxState {
+                working: true,
+                ..idle
+            },
+            &[("ctrl+x", "stop it")],
+            "back",
+        ),
+        (
+            "typed, live, guide",
+            BoxState {
+                typed: true,
+                mode: Guide,
+                ..live
+            },
             &[
                 ("enter", "guide it"),
                 ("ctrl+enter", "send now"),
-                ("ctrl+t", "queue · guide · stop · discuss"),
-                ("ctrl+x", "stop it"),
+                ("ctrl+t", "what enter does while it works"),
             ],
+            "clear",
         ),
         (
-            st(true, true, true, false, Some(Stop), Stop, false),
+            "typed, live, stop & send, stash on",
+            on(BoxState {
+                typed: true,
+                mode: Stop,
+                ..live
+            }),
             &[
                 ("enter", "stop & send"),
                 ("ctrl+enter", "send now"),
-                ("ctrl+t", "queue · guide · stop · discuss"),
-                ("ctrl+x", "stop it"),
+                ("ctrl+t", "what enter does while it works"),
             ],
+            "clear",
         ),
+        // An agent that only queues: no ctrl+t to say.
         (
-            st(true, true, true, false, Some(Discuss), Discuss, false),
+            "typed, live, one way, stash on",
+            on(BoxState {
+                typed: true,
+                ways: false,
+                ..live
+            }),
             &[
-                ("enter", "discuss it in a room"),
-                ("ctrl+t", "queue · guide · stop · discuss"),
-                ("ctrl+x", "stop it"),
+                ("enter", "queue it"),
+                ("ctrl+enter", "send now"),
+                ("ctrl+p", "set aside"),
             ],
+            "clear",
+        ),
+        // esc stops the turn, and says so: no ctrl+x beside it.
+        (
+            "empty, live",
+            live,
+            &[("ctrl+t", "what enter does while it works")],
+            "stop the turn",
         ),
         (
-            st(false, false, false, false, None, Queue, true),
-            &[("cmd+z or ctrl+/", "bring back what you cleared")],
+            "empty, live, queued",
+            BoxState {
+                queued: true,
+                ..live
+            },
+            &[
+                ("ctrl+enter", "send the queue now"),
+                ("ctrl+t", "what enter does while it works"),
+            ],
+            "stop the turn",
         ),
     ];
-    for (i, (s, want)) in cases.iter().enumerate() {
-        assert_eq!(sendmode::box_keys(s), *want, "case {i}");
+    for (name, s, want, esc) in cases {
+        let got = sendmode::box_keys(s);
+        let got: Vec<(&str, &str)> = got.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        assert_eq!(got, *want, "{name}");
+        assert_eq!(sendmode::esc_word(s, false), *esc, "{name}: esc");
     }
+    assert_eq!(sendmode::esc_word(&idle, true), "leave the box");
 }
 
 // ---- the box's keys (paneKey, sendPane) against the host's requests ----
@@ -378,20 +484,6 @@ fn the_ways_enter_sends() {
         assert_eq!(fake.ops(), std::slice::from_ref(want), "case {i}");
         assert_eq!(input(&mut m), "", "case {i}");
     }
-    // Discuss: enter doesn't send; it opens a room on what's typed
-    // (discussTyped).
-    m.cards().host = Some(super::cards_host::host());
-    press(&mut m, "ctrl+t");
-    fake.ops.lock().unwrap().clear();
-    typed(&mut m, "one");
-    press(&mut m, "enter");
-    assert!(fake.ops().is_empty());
-    assert_eq!(input(&mut m), "");
-    let s = m
-        .sheet_as::<rush_ui_social::roomsetup::RoomSetup>()
-        .expect("the room's set-up");
-    assert_eq!(s.from, KEY);
-    assert!(s.fill);
     // An empty box: enter does nothing.
     let (mut m, fake) = hosted("steer", Vec::new());
     press(&mut m, "enter");
@@ -998,12 +1090,15 @@ fn the_local_queue_card() {
         f.contains("↑ edit, reorder or steer  ·  ctrl+enter send now"),
         "{f}"
     );
-    assert!(f.contains("╭─ queuing ─"), "{f}");
+    assert!(f.contains("╭─ enter queues it for when it's done ─"), "{f}");
     // Something typed: the keys give way to when it goes.
     typed(&mut m, "x");
     let f = screen(&mut m).join("\n");
     assert!(f.contains("sends within 15s, or when it's idle"), "{f}");
-    assert!(f.contains("╭─ queuing · ctrl+enter sends it now ─"), "{f}");
+    assert!(
+        f.contains("╭─ enter queues it for when it's done · ctrl+enter sends it now ─"),
+        "{f}"
+    );
 }
 
 /// A held queue says so on its title and on each row; one that isn't
@@ -1343,7 +1438,7 @@ fn queue_edit_in_the_box() {
     press(&mut m, "space");
     assert_eq!(
         flash(&m),
-        "Finish or stash your message before editing the queue"
+        "send, clear or set aside what's typed first, then edit the queue"
     );
 }
 
@@ -1547,13 +1642,13 @@ fn dock_frame_while_it_works() {
     let f = screen(&mut m);
     let n = f.len();
     assert!(
-        f[n - 4].starts_with("  ╭─ queuing · ctrl+t coalesce ─"),
+        f[n - 4].starts_with("  ╭─ enter queues it for when it's done · ctrl+t to guide ─"),
         "{f:?}"
     );
     assert!(f[n - 3].contains("❯ more"), "{f:?}");
     assert_eq!(
         f[n - 1].trim_end(),
-        "    enter queue it  ·  ctrl+enter send now  ·  ctrl+t queue · guide · stop · discuss  ·  f1 more  ·  esc back"
+        "    enter queue it  ·  ctrl+enter send now  ·  ctrl+t what enter does while it works  ·  f1 more  ·  esc clear"
     );
 }
 
@@ -1614,17 +1709,17 @@ fn dock_keys_at_go_widths() {
         (
             "typed-live",
             80,
-            "enter queue it  ·  ctrl+enter send now  ·  esc back",
+            "enter queue it  ·  ctrl+enter send now  ·  esc clear",
         ),
         (
             "typed-live",
             100,
-            "enter queue it  ·  ctrl+enter send now  ·  ctrl+t queue · guide · stop · discuss  ·  esc back",
+            "enter queue it  ·  ctrl+enter send now  ·  esc clear",
         ),
         (
             "typed-live",
             120,
-            "enter queue it  ·  ctrl+enter send now  ·  ctrl+t queue · guide · stop · discuss  ·  f1 more  ·  esc back",
+            "enter queue it  ·  ctrl+enter send now  ·  ctrl+t what enter does while it works  ·  f1 more  ·  esc clear",
         ),
         (
             "queue-picked",
@@ -1644,17 +1739,17 @@ fn dock_keys_at_go_widths() {
         (
             "working",
             80,
-            "ctrl+t queue · guide · stop · discuss  ·  ctrl+x stop it  ·  esc back",
+            "ctrl+t what enter does while it works  ·  ↑ rewind  ·  esc stop the turn",
         ),
         (
             "working",
             100,
-            "ctrl+t queue · guide · stop · discuss  ·  ctrl+x stop it  ·  ↑ rewind  ·  esc back",
+            "ctrl+t what enter does while it works  ·  ↑ rewind  ·  f1 more  ·  esc stop the turn",
         ),
         (
             "working",
             120,
-            "ctrl+t queue · guide · stop · discuss  ·  ctrl+x stop it  ·  ↑ rewind  ·  f1 more  ·  esc back",
+            "ctrl+t what enter does while it works  ·  ↑ rewind  ·  f1 more  ·  ⌥s conversation view  ·  esc stop the turn",
         ),
     ];
     for (st, w, keys) in want {
@@ -1701,6 +1796,9 @@ mod close_tests;
 
 #[path = "tests_stepkeys.rs"]
 mod stepkeys_tests;
+
+#[path = "tests_cursor.rs"]
+mod cursor_tests;
 
 #[path = "tests_arrows.rs"]
 mod arrows_tests;
@@ -1864,3 +1962,11 @@ fn a_stall_with_nothing_to_stop_it_offers_no_keys() {
     );
     assert!(!row.contains("esc"), "{row}");
 }
+
+/// (what, the box, its keys, what esc says).
+type BoxCase = (
+    &'static str,
+    BoxState,
+    &'static [(&'static str, &'static str)],
+    &'static str,
+);

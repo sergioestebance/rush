@@ -1,16 +1,50 @@
 //! The four kits: what go-clean, rust-clean, js-clean and git-clean each
 //! find. Ported from internal/bundled/clean/kits.go:1-241 (rustKit,
-//! cargoHome and sccacheDir at :90-151).
+//! cargoHome and sccacheDir at :90-151). Rust-only: sccache's caches
+//! where projects put them too (sccache_dirs); the targets sessions build
+//! into under rush's scratch root, removed only once nothing uses them;
+//! and each folder's kind for the disk engine (the KIND_ consts), which
+//! the kit reports in disk.candidates. Targets and worktrees carry none:
+//! the engine finds those itself. Nothing here deletes on its own.
 
-use std::collections::HashMap;
-use std::path::Path;
+use std::collections::{BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
+use rush_fleet::disk;
 use rush_plugin::Ctx;
 
 use super::{
     Kit, Session, Thing, cache_dir, command, fleet, is_dir, plural, ran, removed, repos, worktrees,
 };
+
+/// Go's build cache where GOCACHE puts it (the engine's own cache-dir rule
+/// has the default folder).
+pub(crate) const KIND_GO_BUILD_CACHE: &str = "go.build-cache";
+/// gopls's cache.
+pub(crate) const KIND_GO_GOPLS_CACHE: &str = "go.gopls-cache";
+/// golangci-lint's cache (the default folder is the engine's).
+pub(crate) const KIND_GO_LINT_CACHE: &str = "go.golangci-lint-cache";
+/// Cargo's downloaded crates (registry/cache).
+pub(crate) const KIND_RUST_REGISTRY_CACHE: &str = "rust.registry-cache";
+/// Cargo's unpacked crates (registry/src).
+pub(crate) const KIND_RUST_REGISTRY_SRC: &str = "rust.registry-src";
+/// Cargo's git dependencies.
+pub(crate) const KIND_RUST_GIT_DEPS: &str = "rust.git-deps";
+/// An sccache cache: sccache's own, or one a project or agent names.
+pub(crate) const KIND_RUST_SCCACHE: &str = "rust.sccache";
+/// The one target folder CARGO_TARGET_DIR makes every project build into.
+pub(crate) const KIND_RUST_SHARED_TARGET: &str = "rust.shared-target";
+/// pnpm's content-addressed store.
+pub(crate) const KIND_JS_PNPM_STORE: &str = "js.pnpm-store";
+/// npm's cache.
+pub(crate) const KIND_JS_NPM_CACHE: &str = "js.npm-cache";
+/// yarn's cache.
+pub(crate) const KIND_JS_YARN_CACHE: &str = "js.yarn-cache";
+/// bun's install cache.
+pub(crate) const KIND_JS_BUN_CACHE: &str = "js.bun-cache";
+/// node_modules in a linked worktree no session is working in.
+pub(crate) const KIND_JS_NODE_MODULES: &str = "js.node-modules";
 
 static GO: LazyLock<Kit> = LazyLock::new(|| Kit {
     name: "go-clean",
@@ -80,7 +114,8 @@ fn go_things(ctx: &Ctx, _: &[Session]) -> Vec<Thing> {
                 "runs go clean -cache: builds and tests are slower until it fills again",
                 ran("", "go", &["clean", "-cache"]),
             )
-            .at(d),
+            .at(d)
+            .kind(KIND_GO_BUILD_CACHE),
         );
     }
     if let Ok(d) = command(ctx, "", "go", &["env", "GOMODCACHE"])
@@ -96,9 +131,14 @@ fn go_things(ctx: &Ctx, _: &[Session]) -> Vec<Thing> {
             .at(d),
         );
     }
-    for (id, title, dir) in [
-        ("gopls", "gopls cache", "gopls"),
-        ("golangci-lint", "golangci-lint cache", "golangci-lint"),
+    for (id, title, dir, kind) in [
+        ("gopls", "gopls cache", "gopls", KIND_GO_GOPLS_CACHE),
+        (
+            "golangci-lint",
+            "golangci-lint cache",
+            "golangci-lint",
+            KIND_GO_LINT_CACHE,
+        ),
     ] {
         let d = cache_dir(dir);
         if !d.is_empty() && is_dir(&d) {
@@ -107,9 +147,10 @@ fn go_things(ctx: &Ctx, _: &[Session]) -> Vec<Thing> {
                     id,
                     title,
                     "deletes it; it's built again as needed",
-                    removed(&d),
+                    removed(&d, kind),
                 )
-                .at(d),
+                .at(d)
+                .kind(kind),
             );
         }
     }
@@ -117,51 +158,81 @@ fn go_things(ctx: &Ctx, _: &[Session]) -> Vec<Thing> {
 }
 
 fn rust_things(_: &Ctx, seen: &[Session]) -> Vec<Thing> {
-    rust_things_with(&|k| std::env::var(k).ok().filter(|v| !v.is_empty()), seen)
+    rust_things_with(
+        &|k| std::env::var(k).ok().filter(|v| !v.is_empty()),
+        seen,
+        &scratch_roots(),
+    )
 }
 
-/// rust_things with the environment as env says.
+/// Where sessions' scratch folders are, one per project, and in them the
+/// targets sessions build into with CARGO_TARGET_DIR: rush's root in /tmp
+/// and the one in rush's folder sessions started before keep.
+fn scratch_roots() -> Vec<PathBuf> {
+    rush_state::scratch_roots()
+}
+
+/// rust_things with the environment as env says, and the targets under
+/// scans (disk::SCAN_DEPTH down) too.
 pub(super) fn rust_things_with(
     env: &dyn Fn(&str) -> Option<String>,
     seen: &[Session],
+    scans: &[PathBuf],
 ) -> Vec<Thing> {
     let mut out = Vec::new();
     let home = cargo_home(env);
-    for (id, title, dir, does) in [
+    for (id, title, dir, does, kind) in [
         (
             "crates",
             "Cargo's downloaded crates",
             "registry/cache",
             "deletes them: crates download again when next built",
+            KIND_RUST_REGISTRY_CACHE,
         ),
         (
             "crates-src",
             "Cargo's unpacked crates",
             "registry/src",
             "deletes them: cargo unpacks them again from what it downloaded",
+            KIND_RUST_REGISTRY_SRC,
         ),
         (
             "cargo-git",
             "Cargo's git dependencies",
             "git",
             "deletes them: git dependencies are cloned again when next built",
+            KIND_RUST_GIT_DEPS,
         ),
     ] {
         let d = Path::new(&home).join(dir).to_string_lossy().into_owned();
         if is_dir(&d) {
-            out.push(Thing::new(id, title, does, removed(&d)).at(d));
+            out.push(
+                Thing::new(id, title, does, removed(&d, kind))
+                    .at(d)
+                    .kind(kind),
+            );
         }
     }
-    let d = sccache_dir(env);
-    if is_dir(&d) {
+    for (i, d) in sccache_dirs(env, seen).into_iter().enumerate() {
+        // The first is sccache's own, as Go named it; the rest by folder.
+        let (id, title) = if i == 0 && d == sccache_dir(env) {
+            ("sccache".to_string(), "sccache cache".to_string())
+        } else {
+            let base = Path::new(&d)
+                .file_name()
+                .map(|b| b.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            (format!("sccache:{d}"), format!("sccache cache in {base}"))
+        };
         out.push(
             Thing::new(
-                "sccache",
-                "sccache cache",
+                id,
+                title,
                 "deletes it: builds are slower until it fills again",
-                removed(&d),
+                removed(&d, KIND_RUST_SCCACHE),
             )
-            .at(d),
+            .at(d)
+            .kind(KIND_RUST_SCCACHE),
         );
     }
     // One target folder every project builds into.
@@ -171,9 +242,10 @@ pub(super) fn rust_things_with(
                 "target-dir",
                 "Shared target folder",
                 "deletes it: every project builds again from scratch",
-                removed(&d),
+                removed(&d, KIND_RUST_SHARED_TARGET),
             )
-            .at(d),
+            .at(d)
+            .kind(KIND_RUST_SHARED_TARGET),
         );
     }
     // What was built in worktrees no agent is working in. The main
@@ -199,10 +271,33 @@ pub(super) fn rust_things_with(
                 format!("target:{}", w.path),
                 format!("target in {base}"),
                 "deletes it: git ignores it, and a build puts it back",
-                removed(&t),
+                removed(&t, disk::CARGO_TARGET),
             )
             .at(t)
             .within(w.path),
+        );
+    }
+    // What sessions built into their scratch folders with
+    // CARGO_TARGET_DIR (tmp/<project>/<session>/<name>-target): only what
+    // cargo made, never the folders beside it.
+    let mut tmp = BTreeSet::new();
+    for d in scans {
+        disk::find_targets(d, disk::SCAN_DEPTH, &mut tmp);
+    }
+    for t in tmp {
+        let p = t.to_string_lossy().into_owned();
+        let rel = scans
+            .iter()
+            .find_map(|d| t.strip_prefix(d).ok())
+            .map_or_else(|| p.clone(), |r| r.to_string_lossy().into_owned());
+        out.push(
+            Thing::new(
+                format!("target:{p}"),
+                format!("target in rush's scratch: {rel}"),
+                "deletes it once nothing uses it: a build puts it back",
+                removed(&p, disk::CARGO_TARGET),
+            )
+            .at(p),
         );
     }
     out
@@ -233,6 +328,124 @@ fn sccache_dir(env: &dyn Fn(&str) -> Option<String>) -> String {
     cache_dir("sccache")
 }
 
+/// Every sccache cache there is: sccache_dir's first, then the
+/// SCCACHE_DIR a project sets (its .cargo/config.toml's [env], or a .env
+/// or .envrc) in a folder sessions work in or one above it, up to its
+/// repository's top, then any folder in the user's cache folders named
+/// for sccache (one agents pass to each command, which nothing on disk
+/// says). Those that are folders, each once. Rust-only past the first.
+pub(super) fn sccache_dirs(env: &dyn Fn(&str) -> Option<String>, seen: &[Session]) -> Vec<String> {
+    let home = env("HOME").unwrap_or_default();
+    let mut out: Vec<String> = Vec::new();
+    let mut add = |d: String| {
+        let d = d.trim_end_matches('/').to_string();
+        if is_dir(&d) && !out.contains(&d) {
+            out.push(d);
+        }
+    };
+    add(sccache_dir(env));
+    let mut looked = std::collections::HashSet::new();
+    for s in seen {
+        let mut dir = Some(Path::new(&s.cwd));
+        while let Some(d) = dir {
+            if d.as_os_str().is_empty() || !looked.insert(d.to_path_buf()) {
+                break;
+            }
+            for f in [".cargo/config.toml", ".cargo/config"] {
+                if let Some(v) = cargo_env_sccache(&d.join(f), d) {
+                    add(expand(&v, &home, d));
+                }
+            }
+            for f in [".env", ".envrc"] {
+                if let Some(v) = env_file_sccache(&d.join(f)) {
+                    add(expand(&v, &home, d));
+                }
+            }
+            if d.join(".git").exists() || d == Path::new(&home) {
+                break;
+            }
+            dir = d.parent();
+        }
+    }
+    for root in ["Library/Caches", ".cache"] {
+        let root = Path::new(&home).join(root);
+        if home.is_empty() {
+            break;
+        }
+        let Ok(rd) = std::fs::read_dir(&root) else {
+            continue;
+        };
+        let mut named: Vec<String> = rd
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .to_ascii_lowercase()
+                    .contains("sccache")
+            })
+            .map(|e| e.path().to_string_lossy().into_owned())
+            .collect();
+        named.sort();
+        for d in named {
+            add(d);
+        }
+    }
+    out
+}
+
+/// The SCCACHE_DIR a cargo config at path sets in [env]: a string, or a
+/// table's value (relative to the folder holding .cargo when it says so).
+fn cargo_env_sccache(path: &Path, top: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let doc: toml::Table = text.parse().ok()?;
+    match doc.get("env")?.get("SCCACHE_DIR")? {
+        toml::Value::String(s) => Some(s.clone()),
+        toml::Value::Table(t) => {
+            let v = t.get("value")?.as_str()?;
+            let rel = t.get("relative").and_then(toml::Value::as_bool) == Some(true);
+            Some(if rel && !v.starts_with('/') {
+                top.join(v).to_string_lossy().into_owned()
+            } else {
+                v.to_string()
+            })
+        }
+        _ => None,
+    }
+}
+
+/// The SCCACHE_DIR an env file sets: SCCACHE_DIR=… or export SCCACHE_DIR=…,
+/// the last one, unquoted.
+fn env_file_sccache(path: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    // The last one is what a shell is left with.
+    text.lines().rev().find_map(|l| {
+        let l = l.trim();
+        let l = l.strip_prefix("export ").unwrap_or(l).trim_start();
+        let v = l.strip_prefix("SCCACHE_DIR=")?.trim();
+        let v = v
+            .strip_prefix('"')
+            .and_then(|v| v.strip_suffix('"'))
+            .or_else(|| v.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))
+            .unwrap_or(v);
+        (!v.is_empty()).then(|| v.to_string())
+    })
+}
+
+/// v with ~, $HOME and ${HOME} as home, and relative to dir when it isn't
+/// absolute.
+fn expand(v: &str, home: &str, dir: &Path) -> String {
+    let v = if let Some(r) = v.strip_prefix("~/") {
+        format!("{home}/{r}")
+    } else {
+        v.replace("${HOME}", home).replace("$HOME", home)
+    };
+    if v.starts_with('/') {
+        v
+    } else {
+        dir.join(v).to_string_lossy().into_owned()
+    }
+}
+
 fn js_things(ctx: &Ctx, seen: &[Session]) -> Vec<Thing> {
     let mut out = Vec::new();
     if let Ok(d) = command(ctx, "", "pnpm", &["store", "path"])
@@ -245,7 +458,8 @@ fn js_things(ctx: &Ctx, seen: &[Session]) -> Vec<Thing> {
                 "runs pnpm store prune: removes packages no project uses",
                 ran("", "pnpm", &["store", "prune"]),
             )
-            .at(d),
+            .at(d)
+            .kind(KIND_JS_PNPM_STORE),
         );
     }
     if let Ok(d) = command(ctx, "", "npm", &["config", "get", "cache"])
@@ -258,7 +472,8 @@ fn js_things(ctx: &Ctx, seen: &[Session]) -> Vec<Thing> {
                 "runs npm cache clean --force: packages download again when next installed",
                 ran("", "npm", &["cache", "clean", "--force"]),
             )
-            .at(d),
+            .at(d)
+            .kind(KIND_JS_NPM_CACHE),
         );
     }
     if let Ok(d) = command(ctx, "", "yarn", &["cache", "dir"])
@@ -271,7 +486,8 @@ fn js_things(ctx: &Ctx, seen: &[Session]) -> Vec<Thing> {
                 "runs yarn cache clean: packages download again when next installed",
                 ran("", "yarn", &["cache", "clean"]),
             )
-            .at(d),
+            .at(d)
+            .kind(KIND_JS_YARN_CACHE),
         );
     }
     let d = bun_cache();
@@ -283,7 +499,8 @@ fn js_things(ctx: &Ctx, seen: &[Session]) -> Vec<Thing> {
                 "runs bun pm cache rm: packages download again when next installed",
                 ran("", "bun", &["pm", "cache", "rm"]),
             )
-            .at(d),
+            .at(d)
+            .kind(KIND_JS_BUN_CACHE),
         );
     }
     // Dependencies in worktrees no agent is working in. The main
@@ -306,9 +523,11 @@ fn js_things(ctx: &Ctx, seen: &[Session]) -> Vec<Thing> {
                 format!("nm:{}", w.path),
                 format!("node_modules in {base}"),
                 "deletes it: git ignores it, and an install puts it back",
-                removed(&nm),
+                removed(&nm, KIND_JS_NODE_MODULES),
             )
             .at(nm)
+            .kind(KIND_JS_NODE_MODULES)
+            .of_session(w.agents.first().cloned().unwrap_or_default())
             .within(w.path),
         );
     }

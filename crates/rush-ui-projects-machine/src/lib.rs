@@ -7,7 +7,7 @@
 
 // The base's modules, so crate::frame::.. and the like read as they did
 // in rush-ui. Each is the one module, not a copy.
-use rush_ui_base::{config, frame, header, host, list, look, model, sess, session, style, worker};
+use rush_ui_base::{frame, header, host, list, look, model, sess, session, style, worker};
 
 use crate::frame::{Ext, PlaceId};
 use crate::model::Model;
@@ -19,12 +19,15 @@ pub mod clean;
 pub mod data;
 pub mod delete;
 pub mod dire;
+pub mod diskauto;
 pub mod memory;
 pub mod memreview;
 pub mod place;
 #[doc(hidden)]
 pub mod projectmem;
 pub mod prsheet;
+pub mod quiet;
+pub mod research;
 #[doc(hidden)]
 pub mod rows;
 #[doc(hidden)]

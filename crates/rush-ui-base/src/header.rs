@@ -24,6 +24,12 @@ pub const TEXT_AT: usize = 1;
 /// The header's rows of text: the counts, the places, the pages.
 pub const TEXT_ROWS: usize = 3;
 
+/// How many rows a bare hosted view (`rush open <id> --bare`) drew over
+/// its conversation in place of the header, as last drawn: None in any
+/// other view. Kept in Model::kept.
+#[derive(Default, Clone, Copy)]
+pub struct BareTop(pub Option<usize>);
+
 #[derive(Default, Clone, Copy)]
 pub struct Tally {
     pub blocked: usize,
@@ -71,12 +77,34 @@ impl Model {
         clanker::draw_fx(md, self.tick, t.today >= 500.0, clanker::reaction(self))
     }
 
+    /// The agents waiting on you that aren't the conversation open: how
+    /// many, and the one that has waited longest (its key and name), as
+    /// ctrl+n picks (next_needing_you).
+    pub fn waiting_elsewhere(&self) -> Option<(usize, String, String)> {
+        let open = self.session.as_ref().map(|v| v.key.as_str());
+        let mut n = 0;
+        let mut best: Option<&rush_core::agent::Agent> = None;
+        for a in &self.agents {
+            if !a.needs_you() || Some(a.key.as_str()) == open {
+                continue;
+            }
+            n += 1;
+            if best.is_none_or(|b| a.job.updated_at < b.job.updated_at) {
+                best = Some(a);
+            }
+        }
+        best.map(|a| (n, a.key.clone(), one_line(&a.display_name)))
+    }
+
     /// The rows above the body: the header and a rule. With clanker the
     /// header is as tall as he is and the three rows of text (the counts,
     /// the places, the pages) sit beside him from his head down
     /// (`TEXT_AT`); without him it is the three rows. The small screens
     /// keep the taller one, its places and pages a row each.
     pub fn top_h(&self) -> usize {
+        if let Some(n) = self.kept.peek::<BareTop>().and_then(|b| b.0) {
+            return n;
+        }
         if self.w < NARROW {
             5
         } else if self.cfg.hide_logo {
