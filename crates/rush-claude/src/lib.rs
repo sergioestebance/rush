@@ -37,6 +37,7 @@ pub mod discover;
 pub mod efficiency;
 pub mod files;
 pub mod forkcopy;
+pub mod gateway;
 pub mod headless;
 mod heard;
 mod history;

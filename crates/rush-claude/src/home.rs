@@ -261,7 +261,7 @@ pub fn remove_home(home: &Account) -> io::Result<()> {
 // ---- Which login new sessions run as (homes.go) ----
 
 /// Where rush keeps each Claude login's home.
-fn homes_dir() -> PathBuf {
+pub(crate) fn homes_dir() -> PathBuf {
     rush_state::dir().join(crate::adapter::KIND)
 }
 

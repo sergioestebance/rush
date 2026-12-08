@@ -352,6 +352,12 @@ impl Claude {
     /// Refreshes a login's freshest sign-in, where refresh_login reads it:
     /// ~/.claude's, its home's, or the vault's.
     pub fn renew_login(&self, cfg: &Config, lg: &Login) -> Result<(), OauthError> {
+        if rush_state::renewal::by_gateway() {
+            // Only the gateway renews here, under its lock across machines.
+            return Err(OauthError::Other(
+                "the gateway renews this machine's sign-ins".into(),
+            ));
+        }
         let root = active(cfg);
         let res = if signed_in_as(&root) == lg.id {
             oauth::renew(&root)
