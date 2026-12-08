@@ -150,6 +150,16 @@ pub fn keep(p: &Profile) -> adapter::Result<Account> {
 /// `codex login` in a home of its own, which keeps its sign-in in a file
 /// there; done takes it into the vault and removes the home.
 pub(crate) fn sign_in() -> adapter::Result<(Command, SignInDone)> {
+    let home = scratch_home()?;
+    let mut cmd = Command::new(crate::rpc::program());
+    cmd.arg("login").env("CODEX_HOME", &home);
+    let done: SignInDone = Box::new(move || adopt_home(&home));
+    Ok((cmd, done))
+}
+
+/// A Codex home of its own for a sign-in, which keeps its sign-in in a
+/// file there.
+pub(crate) fn scratch_home() -> std::io::Result<PathBuf> {
     let home = rush_state::dir().join(format!("signin-codex-{}", hex(&random::<4>())));
     std::fs::DirBuilder::new()
         .recursive(true)
@@ -159,19 +169,20 @@ pub(crate) fn sign_in() -> adapter::Result<(Command, SignInDone)> {
         &home.join("config.toml"),
         b"cli_auth_credentials_store = \"file\"\n",
     )?;
-    let mut cmd = Command::new(crate::rpc::program());
-    cmd.arg("login").env("CODEX_HOME", &home);
-    let done: SignInDone = Box::new(move || {
-        let out = (|| {
-            let b = std::fs::read(home.join("auth.json")).map_err(|_| err("not signed in"))?;
-            let who = who_is(&b)?;
-            rush_state::vault::vault().put(&vault_key(&who.id), &b)?;
-            Ok(who)
-        })();
-        let _ = std::fs::remove_dir_all(&home);
-        out
-    });
-    Ok((cmd, done))
+    Ok(home)
+}
+
+/// Takes the sign-in `codex login` made in a scratch home into the vault,
+/// then removes the home.
+pub(crate) fn adopt_home(home: &Path) -> adapter::Result<Account> {
+    let out = (|| {
+        let b = std::fs::read(home.join("auth.json")).map_err(|_| err("not signed in"))?;
+        let who = who_is(&b)?;
+        rush_state::vault::vault().put(&vault_key(&who.id), &b)?;
+        Ok(who)
+    })();
+    let _ = std::fs::remove_dir_all(home);
+    out
 }
 
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -193,7 +204,7 @@ pub(crate) fn forget(a: &Account) -> adapter::Result<()> {
 }
 
 /// Writes b to path through a file beside it, only you can read.
-fn write_atomic(path: &Path, b: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_atomic(path: &Path, b: &[u8]) -> std::io::Result<()> {
     let dir = path.parent().unwrap_or(Path::new("."));
     let tmp = dir.join(format!(".auth-{}.json", hex(&random::<6>())));
     let r = write_private(&tmp, b).and_then(|_| std::fs::rename(&tmp, path));

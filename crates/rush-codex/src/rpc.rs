@@ -728,6 +728,13 @@ pub(crate) fn spawn(
             cmd.env(k, v);
         }
     }
+    if crate::gateway::on_stored_login(home) {
+        // The stored ChatGPT login's own sign-in, not a key from serve's
+        // environment.
+        for k in crate::gateway::KEYS {
+            cmd.env_remove(k);
+        }
+    }
     if !home.is_empty() {
         cmd.env("CODEX_HOME", home);
     }

@@ -23,6 +23,25 @@ use crate::json::{get, s};
 /// Codex's token endpoint and its client id, as 0.170.0 has them (strings
 /// of its binary).
 const TOKEN_URL: &str = "https://auth.openai.com/oauth/token";
+
+/// Where refreshes are asked in place of TOKEN_URL: a test's fake server.
+static TOKEN_URL_AT: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(None);
+
+/// Asks url in place of TOKEN_URL, for the whole process: for tests of
+/// what drives this crate. Never set outside a test.
+#[doc(hidden)]
+pub fn point_at(url: &str) {
+    *TOKEN_URL_AT.write().unwrap_or_else(|e| e.into_inner()) = Some(url.to_string());
+}
+
+/// The token endpoint asked: TOKEN_URL unless point_at says.
+pub(crate) fn token_url() -> String {
+    TOKEN_URL_AT
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .unwrap_or_else(|| TOKEN_URL.to_string())
+}
 const CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 
 /// How old a kept sign-in gets before it's refreshed: a day short of the
@@ -49,7 +68,7 @@ fn err(msg: impl Into<String>) -> adapter::Error {
 /// Refreshes the vault's sign-in for a when it's a week old or more, and
 /// no profile is signed in as it.
 pub(crate) fn keep_fresh(profiles: &[Profile], a: &Account) -> adapter::Result<bool> {
-    keep_fresh_in(&rush_state::vault::vault(), TOKEN_URL, profiles, a)
+    keep_fresh_in(&rush_state::vault::vault(), &token_url(), profiles, a)
 }
 
 pub(crate) fn keep_fresh_in(
@@ -58,6 +77,9 @@ pub(crate) fn keep_fresh_in(
     profiles: &[Profile],
     a: &Account,
 ) -> adapter::Result<bool> {
+    if rush_state::renewal::by_gateway() {
+        return Ok(false); // the gateway renews it, under its own lock
+    }
     if FAILED_AT
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -139,7 +161,12 @@ fn due(auth: &[u8], t: Ms) -> Option<String> {
 /// auth with the tokens its refresh token is exchanged for at url and
 /// last_refresh now, everything else as it was. The new sign-in must
 /// still be id's.
-fn refreshed(url: &str, auth: &[u8], refresh: &str, id: &str) -> adapter::Result<Vec<u8>> {
+pub(crate) fn refreshed(
+    url: &str,
+    auth: &[u8],
+    refresh: &str,
+    id: &str,
+) -> adapter::Result<Vec<u8>> {
     let sum: [u8; 32] = Sha256::digest(refresh.as_bytes()).into();
     let refused = || REFUSED.lock().unwrap_or_else(|e| e.into_inner());
     if refused().contains(&sum) {
@@ -203,6 +230,16 @@ fn refreshed(url: &str, auth: &[u8], refresh: &str, id: &str) -> adapter::Result
         return Err(err("its refreshed sign-in is another account's"));
     }
     Ok(next)
+}
+
+/// Whether OpenAI has refused refresh this run: the sign-in has lapsed
+/// until you sign in again.
+pub(crate) fn refused(refresh: &str) -> bool {
+    let sum: [u8; 32] = Sha256::digest(refresh.as_bytes()).into();
+    REFUSED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&sum)
 }
 
 fn lapsed() -> String {
@@ -352,6 +389,25 @@ mod tests {
         // Within the hour it isn't tried again.
         assert!(!keep_fresh_in(&v, &url, &[], &account("fresh-2")).unwrap());
         assert!(asked.try_recv().is_err());
+    }
+
+    // Where a gateway hands out the logins, a kept sign-in however old is
+    // never refreshed on its own.
+    #[test]
+    fn a_gateway_machine_keeps_none_fresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let v = rush_state::vault::Keys::in_files(dir.path().join("vault"));
+        v.put(
+            "codex:fresh-gw",
+            &auth("fresh-gw", "r", "2026-01-01T00:00:00Z"),
+        )
+        .unwrap();
+        let (url, asked) = server(500, String::new());
+        rush_state::renewal::set_thread_by_gateway(Some(true));
+        let got = keep_fresh_in(&v, &url, &[], &account("fresh-gw"));
+        rush_state::renewal::set_thread_by_gateway(None);
+        assert!(!got.unwrap());
+        assert!(asked.try_recv().is_err(), "asked to refresh");
     }
 
     #[test]

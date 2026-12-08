@@ -18,6 +18,7 @@ mod conn;
 mod diff;
 mod discover;
 mod fresh;
+pub mod gateway;
 mod grants;
 mod history;
 pub mod hooks;
@@ -34,6 +35,7 @@ pub mod settings;
 pub use accounts::keep;
 pub use adapter::{Codex, key_flags};
 pub use conn::{Conn, start};
+pub use fresh::point_at;
 pub use quota::{quota, use_reset};
 pub use rpc::{Closed, RpcError};
 
