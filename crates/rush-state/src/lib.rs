@@ -26,6 +26,7 @@ pub mod lastview;
 pub mod nudged;
 pub mod profiles;
 pub mod ranversion;
+pub mod renewal;
 pub mod scratch;
 pub mod settingsfile;
 pub mod setup;
