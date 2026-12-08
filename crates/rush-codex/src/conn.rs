@@ -54,7 +54,7 @@ pub(crate) const REQ_USER_INPUT: &str = "item/tool/requestUserInput";
 pub(crate) const REQ_ELICITATION: &str = "mcpServer/elicitation/request";
 
 /// The Codex home a profile's dir names: its own, else ~/.codex.
-fn codex_home(dir: &str) -> String {
+pub(crate) fn codex_home(dir: &str) -> String {
     if !dir.is_empty() {
         return dir.to_string();
     }

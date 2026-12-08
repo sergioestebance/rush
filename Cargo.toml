@@ -60,6 +60,7 @@ regex = "1"
 # The hand-weighted log tagger behind the linetagPicks setting.
 linetag = { git = "https://github.com/0xdeafcafe/linetag", rev = "c092657debf7b92ddd22892d31ad56acddee24dc" }
 sha2 = "0.10"
+percent-encoding = "2"
 unicode-segmentation = "1.10"
 ureq = "3"
 criterion = { version = "0.7", default-features = false }

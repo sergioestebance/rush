@@ -1322,6 +1322,7 @@ dependencies = [
  "criterion",
  "libc",
  "memchr",
+ "percent-encoding",
  "regex",
  "rush-core",
  "rush-events",

@@ -118,7 +118,7 @@ fn owner_err(e: OauthError) -> OauthError {
 /// An agent whose requests wait at most timeout, or less when they're
 /// part of a reading of usage that has less left of its deadline
 /// (usage::within).
-fn agent(timeout: Duration) -> ureq::Agent {
+pub(crate) fn agent(timeout: Duration) -> ureq::Agent {
     ureq::Agent::config_builder()
         .timeout_global(Some(rush_core::usage::within(timeout)))
         .http_status_as_error(false)
@@ -128,7 +128,7 @@ fn agent(timeout: Duration) -> ureq::Agent {
 }
 
 /// A body read to at most 1 MiB.
-fn body(res: &mut ureq::http::Response<ureq::Body>) -> Vec<u8> {
+pub(crate) fn body(res: &mut ureq::http::Response<ureq::Body>) -> Vec<u8> {
     res.body_mut()
         .with_config()
         .limit(1 << 20)
@@ -217,13 +217,7 @@ pub(crate) fn owner_at(base: &str, raw: &[u8]) -> Result<String, OauthError> {
     if let Some(id) = OWNERS.lock().unwrap_or_else(|e| e.into_inner()).get(&sum) {
         return Ok(id.clone());
     }
-    let mut res =
-        oauth_get(base, "profile", &token).map_err(|_| other("profile request failed"))?;
-    match res.status().as_u16() {
-        200 => {}
-        401 => return Err(OauthError::Expired),
-        s => return Err(other(format!("profile request returned {s}"))),
-    }
+    let prof = profile_at(base, &token)?;
     #[derive(Deserialize, Default)]
     #[serde(default)]
     struct A {
@@ -236,7 +230,7 @@ pub(crate) fn owner_at(base: &str, raw: &[u8]) -> Result<String, OauthError> {
         #[serde(deserialize_with = "nd")]
         account: A,
     }
-    let p: P = serde_json::from_slice(&body(&mut res)).map_err(|e| other(e.to_string()))?;
+    let p: P = serde_json::from_slice(&prof).map_err(|e| other(e.to_string()))?;
     if p.account.uuid.is_empty() {
         return Err(other("profile names no account"));
     }
@@ -245,6 +239,17 @@ pub(crate) fn owner_at(base: &str, raw: &[u8]) -> Result<String, OauthError> {
         .unwrap_or_else(|e| e.into_inner())
         .insert(sum, p.account.uuid.clone());
     Ok(p.account.uuid)
+}
+
+/// Anthropic's profile of whoever token signs in as, at base: its body,
+/// unread. A 401 is an expired token.
+pub(crate) fn profile_at(base: &str, token: &str) -> Result<Vec<u8>, OauthError> {
+    let mut res = oauth_get(base, "profile", token).map_err(|_| other("profile request failed"))?;
+    match res.status().as_u16() {
+        200 => Ok(body(&mut res)),
+        401 => Err(OauthError::Expired),
+        s => Err(other(format!("profile request returned {s}"))),
+    }
 }
 
 /// Asks Anthropic for an account's plan usage with the account's own
@@ -382,8 +387,20 @@ fn config_dir_in(env: &[String]) -> String {
 /// Takes Claude Code's own lock on refreshing dir's sign-in: a folder,
 /// stale once a minute old. A Claude Code starting meanwhile waits for it,
 /// then finds the new sign-in rather than refreshing. Dropping what it
-/// gives lets go.
-pub(crate) fn refresh_lock(dir: &Path) -> Result<impl Drop, OauthError> {
+/// gives lets go. It waits up to wait, trying every 100 ms, for a Claude
+/// Code refreshing it now.
+pub(crate) fn refresh_lock(dir: &Path, wait: Duration) -> Result<impl Drop, OauthError> {
+    let step = Duration::from_millis(100);
+    for _ in 0..wait.as_millis() / step.as_millis() {
+        match take_refresh_lock(dir) {
+            Err(OauthError::InUse) => std::thread::sleep(step),
+            r => return r,
+        }
+    }
+    take_refresh_lock(dir)
+}
+
+fn take_refresh_lock(dir: &Path) -> Result<impl Drop, OauthError> {
     struct Release(std::path::PathBuf);
     impl Drop for Release {
         fn drop(&mut self) {
@@ -418,7 +435,7 @@ pub(crate) fn renew_unless(a: &Account, busy: &dyn Fn(&Account) -> bool) -> Resu
     }
     let v = the_vault();
     let _unlock = v.lock()?;
-    let _release = refresh_lock(&a.config_dir)?;
+    let _release = refresh_lock(&a.config_dir, Duration::ZERO)?;
     renew_at(&token_url(), &|| read_creds(a), &|b| {
         write_creds(a, b).map_err(OauthError::from)
     })?;
@@ -560,7 +577,7 @@ fn refreshed(url: &str, cred: &[u8], c: &OAuth) -> Result<Vec<u8>, OauthError> {
 }
 
 /// An error answer's code: a string, or an object's type.
-fn oauth_error(v: Option<&RawValue>) -> String {
+pub(crate) fn oauth_error(v: Option<&RawValue>) -> String {
     let Some(v) = v else {
         return String::new();
     };

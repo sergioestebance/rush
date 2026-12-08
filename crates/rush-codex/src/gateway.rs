@@ -23,10 +23,7 @@ use crate::json::{get, s};
 
 /// Codex's home here: CODEX_HOME, else ~/.codex.
 pub fn home() -> PathBuf {
-    match std::env::var_os("CODEX_HOME").filter(|h| !h.is_empty()) {
-        Some(h) => PathBuf::from(h),
-        None => PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".codex"),
-    }
+    PathBuf::from(crate::conn::codex_home(""))
 }
 
 fn profile() -> Profile {
@@ -44,11 +41,7 @@ pub fn program() -> Option<String> {
     if p != KIND {
         return Some(p); // the registry's
     }
-    let on_path = std::env::var("PATH")
-        .unwrap_or_default()
-        .split(':')
-        .any(|d| !d.is_empty() && Path::new(d).is_absolute() && Path::new(d).join(KIND).is_file());
-    on_path.then_some(p)
+    crate::rpc::on_path(KIND).then_some(p)
 }
 
 /// The account Codex's home is signed in as now: the one new sessions

@@ -769,7 +769,7 @@ pub(crate) fn program() -> String {
     KIND.to_string()
 }
 
-fn on_path(name: &str) -> bool {
+pub(crate) fn on_path(name: &str) -> bool {
     std::env::var("PATH")
         .unwrap_or_default()
         .split(':')

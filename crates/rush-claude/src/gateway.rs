@@ -14,6 +14,7 @@ use std::io;
 use std::time::Duration;
 
 use base64::Engine;
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use rush_core::time::{Ms, now};
 use rush_state::json::RawJson;
 use rush_state::{Config, Login};
@@ -86,17 +87,9 @@ pub fn dead(cred: &[u8]) -> bool {
     !usable(cred) || oauth::refused(cred)
 }
 
-/// Takes Claude Code's refresh lock on dir, waiting up to 5 s for a
-/// Claude Code refreshing it now.
-fn refresh_lock(dir: &std::path::Path) -> Result<impl Drop, OauthError> {
-    for _ in 0..50 {
-        match oauth::refresh_lock(dir) {
-            Err(OauthError::InUse) => std::thread::sleep(Duration::from_millis(100)),
-            r => return r,
-        }
-    }
-    oauth::refresh_lock(dir)
-}
+/// How long a gateway's write or renewal waits for a Claude Code
+/// refreshing the same folder.
+const LOCK_WAIT: Duration = Duration::from_secs(5);
 
 /// Keeps cred as l's sign-in when it's newer than the one held, or none
 /// is held, or the one held can't sign in, or new (a login rush didn't
@@ -117,7 +110,7 @@ pub fn put(cfg: &Config, l: &Login, cred: &[u8], new: bool) -> Result<(bool, Ms)
     }
     match &p {
         Place::Folder(a) => {
-            let _release = refresh_lock(&a.config_dir)?;
+            let _release = oauth::refresh_lock(&a.config_dir, LOCK_WAIT)?;
             let live = match read_creds(a) {
                 Ok(now) => with_mcp_logins(cred, &now),
                 Err(_) => cred.to_vec(),
@@ -140,7 +133,7 @@ pub fn renew_now(cfg: &Config, id: &str) -> Result<Ms, OauthError> {
         let _unlock = v.lock()?;
         match place(cfg, id) {
             Place::Folder(a) => {
-                let _release = refresh_lock(&a.config_dir)?;
+                let _release = oauth::refresh_lock(&a.config_dir, LOCK_WAIT)?;
                 oauth::renew_at(&oauth::token_url(), &|| read_creds(&a), &|b| {
                     write_creds(&a, b).map_err(OauthError::from)
                 })?;
@@ -278,20 +271,17 @@ fn b64(b: &[u8]) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b)
 }
 
-/// s as a form value: space as +, all but letters, digits and -._~ as
-/// %XX.
+/// What a form value keeps as it is: letters, digits and -._~.
+const FORM: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~');
+
+/// s as a form value, as Claude Code's URLSearchParams has it: space as +,
+/// all but FORM's own as %XX. "%" is escaped too, so each "%20" is a space.
 fn form(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() * 3);
-    for b in s.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
-                out.push(b as char)
-            }
-            b' ' => out.push('+'),
-            _ => out.push_str(&format!("%{b:02X}")),
-        }
-    }
-    out
+    utf8_percent_encode(s, FORM).to_string().replace("%20", "+")
 }
 
 impl Pkce {
@@ -339,31 +329,11 @@ impl std::fmt::Display for FinishError {
     }
 }
 
-fn agent() -> ureq::Agent {
-    ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(30)))
-        .http_status_as_error(false)
-        .max_redirects(0)
-        .build()
-        .into()
-}
-
-fn body(res: &mut ureq::http::Response<ureq::Body>) -> Vec<u8> {
-    res.body_mut()
-        .with_config()
-        .limit(1 << 20)
-        .read_to_vec()
-        .unwrap_or_default()
-}
-
 /// An error answer's code, short: a string, or an object's type.
 fn error_code(v: &Value) -> String {
-    let e = &v["error"];
-    let code = e
-        .as_str()
-        .or_else(|| e["type"].as_str())
-        .unwrap_or_default();
-    code.chars()
+    let e = serde_json::value::to_raw_value(&v["error"]).ok();
+    oauth::oauth_error(e.as_deref())
+        .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
         .take(60)
         .collect()
@@ -396,13 +366,13 @@ pub fn finish(p: &Pkce, pasted: &str) -> Result<Login, FinishError> {
         "code_verifier": p.verifier,
         "state": p.state,
     });
-    let mut res = agent()
+    let mut res = oauth::agent(Duration::from_secs(30))
         .post(&oauth::token_url())
         .header("Content-Type", "application/json")
         .send(ask.to_string().as_bytes())
         .map_err(|_| FinishError::Failed("token request failed".into()))?;
     let status = res.status().as_u16();
-    let got: Value = serde_json::from_slice(&body(&mut res)).unwrap_or(Value::Null);
+    let got: Value = serde_json::from_slice(&oauth::body(&mut res)).unwrap_or(Value::Null);
     if status != 200 {
         let code = error_code(&got);
         return Err(FinishError::Refused(if code.is_empty() {
@@ -473,20 +443,13 @@ pub fn finish(p: &Pkce, pasted: &str) -> Result<Login, FinishError> {
 
 /// Who a new sign-in's token is: Anthropic's profile.
 fn profile(token: &str) -> Result<Value, FinishError> {
-    let mut res = agent()
-        .get(&format!("{}profile", oauth::api()))
-        .header("Authorization", &format!("Bearer {token}"))
-        .header("Accept", "application/json")
-        .header("anthropic-beta", "oauth-2025-04-20")
-        .call()
-        .map_err(|_| FinishError::Failed("profile request failed".into()))?;
-    let status = res.status().as_u16();
-    if status != 200 {
-        return Err(FinishError::Failed(format!(
-            "profile request returned {status}"
-        )));
-    }
-    serde_json::from_slice(&body(&mut res))
+    let b = oauth::profile_at(&oauth::api(), token).map_err(|e| {
+        FinishError::Failed(match e {
+            OauthError::Expired => "profile request returned 401".into(),
+            e => e.to_string(),
+        })
+    })?;
+    serde_json::from_slice(&b)
         .map_err(|_| FinishError::Failed("Anthropic's profile isn't readable".into()))
 }
 
