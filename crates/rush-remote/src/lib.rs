@@ -20,6 +20,7 @@ pub mod devices;
 pub mod expose;
 pub mod git;
 pub mod http;
+pub mod logins;
 pub mod others;
 pub mod pair;
 pub mod plugins;
@@ -31,6 +32,7 @@ pub mod sshd;
 pub mod sshkey;
 pub mod sshwire;
 mod subreplay;
+pub mod switcher;
 pub mod watch;
 pub mod web;
 mod yours;
@@ -40,6 +42,8 @@ pub use ctx::Ctx;
 pub use plugins::{PLUGIN_CLOUDFLARED, PLUGIN_REMOTE, PLUGIN_SSH, PLUGIN_TAILSCALE};
 pub use server::{Server, Session, StartRequest};
 
+#[cfg(test)]
+mod tests_logins;
 #[cfg(test)]
 mod tests_resume;
 #[cfg(test)]

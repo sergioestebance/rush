@@ -301,6 +301,10 @@ pub struct Server {
     pub(crate) live: LiveConns,
     /// Each SSH device's rush.
     pub(crate) tuis: crate::sshd::Tuis,
+    /// The sign-ins the login API has under way (logins.rs).
+    pub(crate) flows: crate::logins::Flows,
+    /// How long one waits to be finished: logins::FLOW_FOR.
+    pub flow_for: Duration,
 }
 
 impl Server {
@@ -322,6 +326,8 @@ impl Server {
             devs: Devices::default(),
             live: LiveConns::default(),
             tuis: crate::sshd::Tuis::default(),
+            flows: crate::logins::Flows::default(),
+            flow_for: crate::logins::FLOW_FOR,
         }
     }
 
@@ -425,7 +431,14 @@ impl Server {
             }
         };
         if segs.first() == Some(&"m") && segs.len() >= 3 {
+            if cookie.is_some() && segs.get(2..4) == Some(&["api", "logins"][..]) {
+                // Not through a hub either: the peer would see the hub's token.
+                return fail(403, "only serve's token manages logins");
+            }
             return self.proxy(r, segs[1]);
+        }
+        if let Some(resp) = self.logins_api(r, &segs, cookie.is_some()) {
+            return resp;
         }
         match segs.as_slice() {
             ["api", "machines"] => allow(get, "GET, HEAD").unwrap_or_else(|| self.machines()),
