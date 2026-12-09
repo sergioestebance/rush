@@ -1,8 +1,9 @@
 //! One provider's models in another's harness, where the provider serves
 //! the API that harness speaks: DeepSeek and GLM in Claude Code, on their
 //! Anthropic-compatible APIs, and Anthropic, OpenAI, DeepSeek and GLM in
-//! Pi. Each is paid for per token with the provider's API key, which
-//! Settings › Providers keeps.
+//! Pi. Each is paid for with the provider's key, which Settings ›
+//! Providers keeps: per token, but for GLM's, whose endpoints here are
+//! its Coding Plan's, which the key draws from (rush's own, after Go).
 //!
 //! Pairs that would need a translator aren't here: Claude Code speaks only
 //! Anthropic's API, which OpenAI doesn't serve, and Codex only OpenAI's
@@ -19,9 +20,14 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 
 use rush_core::adapter::{
-    Adapter, Conn, Driver, Feature, Features, Kind, Level, PlanRider, Profile, Programmer,
-    Provided, Registry, Result, Rider, Sink, StartOptions, Support,
+    Account, Adapter, AdapterRef, Choice, Choices, Chooser, Conn, ContextWindower, Driver, Feature,
+    Features, Follow, HistoryFollower, HistoryReader, Kind, Level, PlanRider, Profile, Programmer,
+    Provided, QuotaSource, Registry, Result, Rider, Session, Sink, StartOptions, Support,
+    TranscriptLocator, Transcripts,
 };
+use rush_core::event::Event;
+use rush_core::time::Ms;
+use rush_core::usage::Quota;
 
 use crate::{Getenv, process_env};
 
@@ -50,6 +56,8 @@ const NONE: Pair0 = Pair0 {
     pi_api: "",
     models: &[],
     plan: false,
+    coding_plan: false,
+    zai: false,
 };
 
 impl std::ops::Deref for Pair {
@@ -74,14 +82,22 @@ pub struct Pair0 {
     /// rush's own in models.json, speaking pi_api, with models to offer.
     pi_provider: &'static str,
     pi_api: &'static str,
+    /// The provider's models: Pi's models.json, and in Claude Code what
+    /// its picker and the agents rush offers name (Rust-only there).
     models: &'static [&'static str],
     /// Runs the provider on the plan the harness is signed in to (Pi's
     /// own /login), in the harness's own folder, with no key at all.
     plan: bool,
+    /// Its key draws from GLM's Coding Plan, whose limits it reads.
+    coding_plan: bool,
+    /// Claude Code set up as Z.ai's guide says (zai_env), its models'
+    /// window 1M (Rust-only).
+    zai: bool,
 }
 
-// ponytail: DeepSeek's and GLM's model ids are as they were named in 2026;
-// read the provider's /models when they go stale.
+// ponytail: DeepSeek's and GLM's model ids are as they were named in 2026
+// (the Coding Plan serves GLM-5.3 and its Flash only); read the
+// provider's /models when they go stale.
 const PAIRS: [Pair0; 8] = [
     Pair0 {
         kind: "deepseek-claude",
@@ -89,14 +105,18 @@ const PAIRS: [Pair0; 8] = [
         provider: "deepseek",
         harness: CLAUDE,
         url: "https://api.deepseek.com/anthropic",
+        models: &["deepseek-chat", "deepseek-reasoner"],
         ..NONE
     },
     Pair0 {
         kind: "glm-claude",
-        name: "GLM in Claude Code",
+        name: "GLM Coding Plan in Claude Code",
         provider: "glm",
         harness: CLAUDE,
         url: "https://api.z.ai/api/anthropic",
+        models: &["glm-5.3", "glm-5.3-flash"],
+        coding_plan: true,
+        zai: true,
         ..NONE
     },
     Pair0 {
@@ -146,13 +166,14 @@ const PAIRS: [Pair0; 8] = [
     },
     Pair0 {
         kind: "glm-pi",
-        name: "GLM in Pi",
+        name: "GLM Coding Plan in Pi",
         provider: "glm",
         harness: PI,
         url: "https://api.z.ai/api/coding/paas/v4",
         pi_provider: "rush-glm",
         pi_api: "openai-completions",
-        models: &["glm-4.6", "glm-4.5-air"],
+        models: &["glm-5.3", "glm-5.3-flash"],
+        coding_plan: true,
         ..NONE
     },
 ];
@@ -193,11 +214,16 @@ impl Pair {
         dir.join(self.kind).to_string_lossy().into_owned()
     }
 
-    fn harness_driver(&self) -> Result<rush_core::adapter::AdapterRef> {
+    fn harness_driver(&self) -> Result<AdapterRef> {
         self.reg
             .get(self.harness)
             .filter(|a| a.driver().is_some())
             .ok_or_else(|| err(format!("rush can't run {}", self.harness)))
+    }
+
+    /// The pair's harness adapter, when one is registered.
+    fn harness_adapter(&self) -> Option<AdapterRef> {
+        self.reg.get(self.harness)
     }
 
     /// Runs Pi on the provider's plan its /login signed in to, with the
@@ -308,6 +334,70 @@ pub fn claude_env(url: &str, key: &str, model: &str) -> Vec<String> {
     env
 }
 
+/// GLM's model in Claude Code with its 1M window: glm-5.3 and its Flash
+/// as glm-5.3[1m] (Z.ai's guide names them so); any other as it is.
+pub fn zai_model(model: &str) -> String {
+    if model.starts_with("glm-5") && !model.ends_with("[1m]") {
+        format!("{model}[1m]")
+    } else {
+        model.to_string()
+    }
+}
+
+/// GLM's main model in Claude Code when none is picked, and the one its
+/// background jobs and haiku run on (Z.ai's guide).
+pub const ZAI_MAIN: &str = "glm-5.3[1m]";
+pub const ZAI_FAST: &str = "glm-5.3-flash[1m]";
+
+/// Claude Code on GLM's Coding Plan, as Z.ai's guide sets it up
+/// (docs.z.ai/devpack/tool/claude): claude_env's endpoint and key, opus
+/// and sonnet on the model picked (else glm-5.3), haiku and Claude Code's
+/// background jobs on Flash, both with their 1M window, a long timeout,
+/// and no telemetry. The model picked stays ANTHROPIC_MODEL (Rust-only).
+pub fn zai_env(url: &str, key: &str, model: &str) -> Vec<String> {
+    let mut env = claude_env(url, key, "");
+    let main = if model.is_empty() {
+        ZAI_MAIN.to_string()
+    } else {
+        zai_model(model)
+    };
+    if !model.is_empty() {
+        env.push(format!("ANTHROPIC_MODEL={main}"));
+    }
+    for a in [
+        "ANTHROPIC_DEFAULT_OPUS_MODEL",
+        "ANTHROPIC_DEFAULT_SONNET_MODEL",
+        "ANTHROPIC_DEFAULT_FABLE_MODEL",
+    ] {
+        env.push(format!("{a}={main}"));
+    }
+    for a in [
+        "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+        "ANTHROPIC_SMALL_FAST_MODEL",
+    ] {
+        env.push(format!("{a}={ZAI_FAST}"));
+    }
+    env.extend(
+        [
+            "API_TIMEOUT_MS=3000000",
+            "CLAUDE_CODE_MAX_CONTEXT_TOKENS=1000000",
+            "CLAUDE_CODE_AUTO_COMPACT_WINDOW=1000000",
+            "DISABLE_TELEMETRY=1",
+        ]
+        .map(String::from),
+    );
+    env
+}
+
+/// A Z.ai pair's models' window in Claude Code (zai_env sets it).
+pub const ZAI_WINDOW: i64 = 1_000_000;
+
+impl ContextWindower for Pair {
+    fn context_window(&self, _model: &str) -> i64 {
+        ZAI_WINDOW
+    }
+}
+
 impl Adapter for Pair {
     fn kind(&self) -> Kind {
         Kind::from(self.kind)
@@ -319,9 +409,13 @@ impl Adapter for Pair {
     /// pays, and has no window to show.
     fn features(&self) -> Features {
         let mut out = self.reg.features(self.harness).unwrap_or_default();
-        // Its sessions are in a folder of its own, found by nothing yet,
-        // and the harness's commands and prices are for its own provider.
-        for f in [Feature::Live, Feature::History, Feature::Commands] {
+        // Its sessions are in a folder of its own, and the harness's
+        // commands and prices are for its own provider. Its history is the
+        // harness's, read in that folder (Rust-only: Go found a provider in
+        // another's harness by nothing, cross.go saying History No, "not
+        // for a provider in another's harness yet", so a finished pair
+        // session's conversation left the list with its last turn).
+        for f in [Feature::Live, Feature::Commands] {
             out.insert(
                 f,
                 Support::NO.with("not for a provider in another's harness yet"),
@@ -339,6 +433,13 @@ impl Adapter for Pair {
         );
         out.insert(Feature::SignIn, no("an API key, not a sign-in"));
         out.insert(Feature::Effort, no("as the provider serves it"));
+        if self.coding_plan {
+            let key = "one Coding Plan key, kept in Settings › Providers";
+            out.insert(Feature::Quota, Support::YES.with("the GLM Coding Plan's"));
+            out.insert(Feature::Pricing, no("the plan's, not per token"));
+            out.insert(Feature::Switch, no(key));
+            out.insert(Feature::SignIn, no("a Coding Plan key, not a sign-in"));
+        }
         if self.plan {
             out.insert(Feature::Quota, no("your plan's, which Pi doesn't report"));
             out.insert(Feature::Switch, no("the one Pi's /login signed in"));
@@ -366,13 +467,70 @@ impl Adapter for Pair {
             dir: self.home(),
         }]
     }
+    /// The harness's: a pair in Claude Code writes Claude Code's
+    /// transcripts in the pair's folder, and the pane reads them as they
+    /// grow; Pi's sessions rush can't read yet.
+    fn claude_transcripts(&self) -> bool {
+        self.harness_adapter()
+            .is_some_and(|a| a.claude_transcripts())
+    }
     rush_core::has!(
         driver: Driver,
         programmer: Programmer,
         rider: Rider,
         provided: Provided,
         plan_rider: PlanRider,
+        transcript_locator: TranscriptLocator,
+        transcripts: Transcripts,
+        history_reader: HistoryReader,
+        history_follower: HistoryFollower,
     );
+    /// A Claude Code pair's own models, with Claude Code's modes: what a
+    /// session's picker and the agents rush offers other sessions name
+    /// ("glm-5.3"), rather than Claude's names it maps to them.
+    fn chooser(&self) -> Option<&dyn Chooser> {
+        (self.harness == CLAUDE && !self.models.is_empty()).then_some(self as &dyn Chooser)
+    }
+    /// Its models' window, where rush sets it (zai_env).
+    fn context_windower(&self) -> Option<&dyn ContextWindower> {
+        self.zai.then_some(self as &dyn ContextWindower)
+    }
+    /// GLM's Coding Plan's limits, which its key draws from.
+    fn quota_source(&self) -> Option<&dyn QuotaSource> {
+        self.coding_plan.then_some(self as &dyn QuotaSource)
+    }
+}
+
+impl Chooser for Pair {
+    fn choices(&self) -> Choices {
+        let mut c = self.reg.choices_of(self.harness).unwrap_or_default();
+        c.efforts.clear(); // as the provider serves it
+        c.models = self
+            .models
+            .iter()
+            .map(|m| Choice {
+                id: (*m).to_string(),
+                ..Choice::default()
+            })
+            .collect();
+        c
+    }
+}
+
+impl QuotaSource for Pair {
+    /// The Coding Plan's limits, read with the key Settings › Providers
+    /// keeps. It reads the keychain: never on the UI thread.
+    fn quota(&self, _: &Profile, _: &Account) -> Result<Quota> {
+        let key = rush_state::vault::api_key(self.provider);
+        if key.is_empty() {
+            return Err(err(format!(
+                "{} has no {}: add one in Settings › Providers",
+                self.reg.provider_label(self.provider),
+                self.reg.key_name(self.provider)
+            )));
+        }
+        rush_acp::glm::Glm::new().plan_quota(&key)
+    }
 }
 
 impl Rider for Pair {
@@ -416,8 +574,9 @@ impl Driver for Pair {
         };
         if key.is_empty() {
             return Err(err(format!(
-                "{} has no API key: add one in Settings › Providers",
-                self.reg.provider_label(self.provider)
+                "{} has no {}: add one in Settings › Providers",
+                self.reg.provider_label(self.provider),
+                self.reg.key_name(self.provider)
             )));
         }
         if o.profile.dir.is_empty() {
@@ -427,6 +586,14 @@ impl Driver for Pair {
         o.effort.clear();
         o.binary = self.reg.path(self.harness);
         let h = self.harness_driver()?;
+        if self.harness == CLAUDE && self.zai {
+            o.env.extend(zai_env(self.url, &key, &o.model));
+            // Its 1M window, as the model's own name says it.
+            if !o.model.is_empty() {
+                o.model = zai_model(&o.model);
+            }
+            return h.driver().expect("checked").start(o, sink);
+        }
         if self.harness == CLAUDE {
             o.env.extend(claude_env(self.url, &key, &o.model));
             return h.driver().expect("checked").start(o, sink);
@@ -441,6 +608,71 @@ impl Driver for Pair {
         o.flags
             .splice(0..0, ["--provider".into(), self.pi_provider.into()]);
         h.driver().expect("checked").start(o, sink)
+    }
+}
+
+/// A pair's sessions live in its own folder, in its harness's formats, so
+/// every transcript part is the harness's, said in the pair's profile
+/// (whose dir is that folder): located, found again and read back by the
+/// same machinery as the harness's own sessions.
+impl TranscriptLocator for Pair {
+    fn transcript_path(&self, p: &Profile, cwd: &str, sid: &str) -> String {
+        self.harness_adapter()
+            .and_then(|h| {
+                h.transcript_locator()
+                    .map(|t| t.transcript_path(p, cwd, sid))
+            })
+            .unwrap_or_default()
+    }
+}
+
+impl Transcripts for Pair {
+    fn find_transcript(&self, p: &Profile, cwd: &str, sid: &str) -> String {
+        self.harness_adapter()
+            .and_then(|h| h.transcripts().map(|t| t.find_transcript(p, cwd, sid)))
+            .unwrap_or_default()
+    }
+    fn find_transcripts(&self, p: &Profile, wants: &[(&str, &str)]) -> Vec<String> {
+        self.harness_adapter()
+            .and_then(|h| h.transcripts().map(|t| t.find_transcripts(p, wants)))
+            .unwrap_or_else(|| wants.iter().map(|_| String::new()).collect())
+    }
+    fn transcripts_dir(&self, p: &Profile) -> String {
+        self.harness_adapter()
+            .and_then(|h| h.transcripts().map(|t| t.transcripts_dir(p)))
+            .unwrap_or_default()
+    }
+}
+
+impl HistoryReader for Pair {
+    fn history(
+        &self,
+        s: &Session,
+        before: Ms,
+        most: usize,
+        each: &mut dyn FnMut(Vec<Event>) -> bool,
+    ) -> Result<()> {
+        // The adapter stays: its part is borrowed of it.
+        let a = self
+            .harness_adapter()
+            .ok_or_else(|| err(format!("rush can't run {}", self.harness)))?;
+        let h = a
+            .history_reader()
+            .ok_or_else(|| err(format!("rush can't read {}'s sessions yet", self.harness)))?;
+        h.history(s, before, most, each)
+    }
+}
+
+impl HistoryFollower for Pair {
+    fn follow_history(&self, s: &Session) -> Result<Box<dyn Follow>> {
+        // The adapter stays: its part is borrowed of it.
+        let a = self
+            .harness_adapter()
+            .ok_or_else(|| err(format!("rush can't run {}", self.harness)))?;
+        let h = a
+            .history_follower()
+            .ok_or_else(|| err(format!("rush can't read {}'s sessions yet", self.harness)))?;
+        h.follow_history(s)
     }
 }
 
@@ -476,6 +708,105 @@ mod tests {
                 .contains(&"ANTHROPIC_DEFAULT_OPUS_MODEL=glm-4.6".to_string()),
             "a model picked stands in for opus"
         );
+    }
+
+    /// GLM in Claude Code as Z.ai's guide sets it up: with a model picked
+    /// and with none, every variable it gets, in order.
+    #[test]
+    fn glm_in_claude_code_is_set_up_as_zai_says() {
+        let base = [
+            "ANTHROPIC_BASE_URL=https://api.z.ai/api/anthropic",
+            "ANTHROPIC_AUTH_TOKEN=zk",
+            "ANTHROPIC_API_KEY=",
+            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1",
+        ];
+        let tail = [
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL=glm-5.3-flash[1m]",
+            "ANTHROPIC_SMALL_FAST_MODEL=glm-5.3-flash[1m]",
+            "API_TIMEOUT_MS=3000000",
+            "CLAUDE_CODE_MAX_CONTEXT_TOKENS=1000000",
+            "CLAUDE_CODE_AUTO_COMPACT_WINDOW=1000000",
+            "DISABLE_TELEMETRY=1",
+        ];
+        for (model, picked, main) in [
+            ("", None, "glm-5.3[1m]"),
+            ("glm-5.3", Some("glm-5.3[1m]"), "glm-5.3[1m]"),
+            ("glm-5.3[1m]", Some("glm-5.3[1m]"), "glm-5.3[1m]"),
+            (
+                "glm-5.3-flash",
+                Some("glm-5.3-flash[1m]"),
+                "glm-5.3-flash[1m]",
+            ),
+        ] {
+            let mut want: Vec<String> = base.iter().map(|s| s.to_string()).collect();
+            if let Some(p) = picked {
+                want.push(format!("ANTHROPIC_MODEL={p}"));
+            }
+            for a in ["OPUS", "SONNET", "FABLE"] {
+                want.push(format!("ANTHROPIC_DEFAULT_{a}_MODEL={main}"));
+            }
+            want.extend(tail.iter().map(|s| s.to_string()));
+            assert_eq!(
+                zai_env("https://api.z.ai/api/anthropic", "zk", model),
+                want,
+                "{model:?}"
+            );
+        }
+        // Only GLM's pair: DeepSeek's keeps claude_env as it was.
+        let reg = Registry::new();
+        reg.register(rush_claude::Claude::new());
+        assert!(pair(&reg, "glm-claude").zai);
+        assert!(!pair(&reg, "deepseek-claude").zai);
+        // The window rush shows for it is the 1M it runs with.
+        reg.register(pair(&reg, "glm-claude"));
+        reg.register(pair(&reg, "deepseek-claude"));
+        for (k, m, w) in [
+            ("glm-claude", "glm-5.3", 1_000_000),
+            ("glm-claude", "glm-5.3-flash[1m]", 1_000_000),
+            ("deepseek-claude", "deepseek-chat", 200_000),
+        ] {
+            assert_eq!(reg.context_window(k, m), w, "{k} {m}");
+        }
+    }
+
+    // A pair's history is its harness's, in the pair's own folder: a
+    // finished GLM-in-Claude-Code session keeps a transcript the registry
+    // can name and read back, so the list holds its conversation past its
+    // last turn (Go found a provider in another's harness by nothing:
+    // cross.go's Features said History No).
+    #[test]
+    fn a_pairs_history_is_its_harnesses() {
+        let reg = Registry::new();
+        reg.register(rush_claude::Claude::new());
+        for p in pairs_with(&reg, Arc::new(|_| None), None) {
+            reg.register(p);
+        }
+        let home = tempfile::tempdir().unwrap();
+        let p = Profile {
+            kind: Kind::from("glm-claude"),
+            name: "GLM in Claude Code".into(),
+            dir: home.path().to_string_lossy().into_owned(),
+        };
+        let (cwd, sid) = (
+            "/Users/afr/Source/github.com/0xdeafcafe/rush",
+            "d2eea96b-f6e0-4faa-914a-50f811af25d8",
+        );
+        // Located: the pair's folder, in Claude Code's own layout.
+        let want = home
+            .path()
+            .join("projects/-Users-afr-Source-github-com-0xdeafcafe-rush")
+            .join(format!("{sid}.jsonl"))
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(reg.transcript_path("glm-claude", &p, cwd, sid), want);
+        // Read back through the registry's parts, and said to write the
+        // harness's transcripts, so the pane follows them as they grow.
+        let a = reg.get("glm-claude").unwrap();
+        assert!(a.transcripts().is_some());
+        assert!(a.history_reader().is_some());
+        assert!(a.history_follower().is_some());
+        assert!(a.claude_transcripts());
+        assert!(reg.supports("glm-claude", Feature::History));
     }
 
     // Pi reads a provider it knows from the key's variable, and one it
@@ -531,6 +862,19 @@ mod tests {
         assert_eq!(f[&Feature::Quota].note, "paid per token with the API key");
         assert_eq!(f[&Feature::Live].is, rush_core::adapter::Has::No);
         assert!(f.contains_key(&Feature::Rewind));
+        // A pair in Claude Code is read as Claude Code's transcripts are.
+        assert!(reg.reads_as_claude("glm-claude"));
+        assert!(reg.reads_as_claude("deepseek-claude"));
+        assert!(!reg.reads_as_claude("deepseek-pi"));
+        assert!(reg.get("deepseek-claude").unwrap().quota_source().is_none());
+        // GLM's key draws from its Coding Plan, whose limits it reads.
+        let glm = reg.get("glm-claude").unwrap();
+        assert_eq!(glm.name(), "GLM Coding Plan in Claude Code");
+        assert!(glm.quota_source().is_some());
+        let f = reg.features("glm-claude").unwrap();
+        assert_eq!(f[&Feature::Quota].is, rush_core::adapter::Has::Yes);
+        assert_eq!(f[&Feature::Quota].note, "the GLM Coding Plan's");
+        assert_eq!(pair(&reg, "glm-pi").models, ["glm-5.3", "glm-5.3-flash"]);
         let plan = reg.features("anthropic-plan-pi").unwrap();
         assert_eq!(plan[&Feature::SignIn].note, "Pi's own /login, in Pi");
         assert!(!plan.contains_key(&Feature::Rewind));

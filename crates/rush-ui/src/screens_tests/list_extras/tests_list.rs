@@ -43,6 +43,128 @@ fn hidden_columns() {
     assert!(m.name_column(200) >= before);
 }
 
+/// A column left on has the room of those turned off: CPU alone stays in
+/// a list too narrow for all six, as RAM alone does.
+#[test]
+fn a_column_alone_keeps_its_room() {
+    let mut m = model_of(vec![agent("a1", "one", State::Idle, 1)], 200, 50);
+    assert_eq!(m.col_widths(80)[1], 0, "all six on, CPU goes under 96");
+    for only in ["cpu", "ram"] {
+        m.cfg.hide_columns = ["running", "cpu", "ram", "tokens", "cost", "time"]
+            .iter()
+            .filter(|c| **c != only)
+            .map(|c| c.to_string())
+            .collect();
+        let at = if only == "cpu" { 1 } else { 2 };
+        for w in [200, 80, 50] {
+            let c = m.col_widths(w);
+            assert!(c[at] > 0, "{only} at {w}: {c:?}");
+            assert_eq!(c.iter().filter(|n| **n > 0).count(), 1, "{only} at {w}");
+        }
+        assert_eq!(m.col_widths(40), [0; 6], "{only}: no room at all");
+    }
+}
+
+/// A rush session's work as its host counted it: the WORK column says
+/// its tasks done of all and the files it changed, and the weight by its
+/// name fills as there's more to it; a list where no row has any has
+/// neither (Rust-only).
+#[test]
+fn work_column_and_weight() {
+    use rush_core::agent::Work;
+    let mut big = agent("a1", "add Apple Pay to checkout", State::Idle, 0);
+    big.work = Work {
+        done: 13,
+        total: 18,
+        files: 42,
+    };
+    let mut small = agent("b2", "fix the flaky rounding test", State::Idle, 0);
+    small.work = Work {
+        done: 2,
+        total: 2,
+        files: 1,
+    };
+    let none = agent("c3", "what does this regex do", State::Idle, 0);
+    let m = model_of(vec![big, small, none], 200, 50);
+    let h = text_of(&m.column_header(200));
+    assert!(h.contains("WORK"), "{h:?}");
+    // (row, what it says, what it doesn't)
+    let cases: [(usize, &[&str], &[&str]); 3] = [
+        (0, &["▮▮▮ add Apple Pay", "13/18 · 42f"], &[]),
+        (1, &["▮▯▯ fix the", "2/2 ·  1f"], &[]),
+        (2, &["▯▯▯ what does"], &["/"]),
+    ];
+    for (i, has, lacks) in cases {
+        let row = m.agent_line(i, 196, 200, false, 30, false, None).plain();
+        for want in has {
+            assert!(row.contains(want), "row {i} says {want:?}: {row:?}");
+        }
+        for not in lacks {
+            assert!(!row.contains(not), "row {i} doesn't say {not:?}: {row:?}");
+        }
+    }
+    let quiet = model_of(vec![agent("d4", "no work to it", State::Idle, 0)], 200, 50);
+    assert!(!text_of(&quiet.column_header(200)).contains("WORK"));
+    let row = quiet
+        .agent_line(0, 196, 200, false, 30, false, None)
+        .plain();
+    assert!(!row.contains('▯'), "{row:?}");
+}
+
+/// "Sort rows by" orders the rows inside a section, biggest first; by
+/// name a section keeps its own order (Rust-only: Go's moved no row).
+#[test]
+fn sort_rows_by_reorders_a_section() {
+    use rush_core::agent::Work;
+    let mk = |id: &str, cost: f64, mem: u64, files: u16| {
+        let mut a = agent(id, id, State::Idle, 5);
+        a.spend.cost = cost;
+        a.mem = mem;
+        a.work = Work {
+            done: 0,
+            total: 0,
+            files,
+        };
+        a
+    };
+    let agents = || {
+        vec![
+            mk("a1", 1.0, 30, 9),
+            mk("b2", 3.0, 10, 2),
+            mk("c3", 2.0, 20, 40),
+        ]
+    };
+    let order = |m: &crate::model::Model| -> Vec<String> {
+        m.lines
+            .iter()
+            .filter_map(|l| match l {
+                ListLine::Agent(i) => Some(m.agents[*i].key.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    let mut m = model_of(agents(), 200, 50);
+    let own = order(&m);
+    // (sort by, the rows in order)
+    let cases: [(&str, [&str; 3]); 4] = [
+        ("cost", ["b2", "c3", "a1"]),
+        ("ram", ["a1", "c3", "b2"]),
+        ("work", ["c3", "a1", "b2"]),
+        ("name", ["", "", ""]),
+    ];
+    for (by, want) in cases {
+        m.cfg.sort_by = by.into();
+        m.rebuild();
+        let got = order(&m);
+        if by == "name" {
+            assert_eq!(got, own, "by name, its own order");
+            continue;
+        }
+        let ids: Vec<&str> = got.iter().map(|k| &k[k.len() - 2..]).collect();
+        assert_eq!(ids, want, "by {by}");
+    }
+}
+
 /// Rows stack once the list has StackAt percent of the screen or less,
 /// and only when too narrow once that's off (stacked_test.go).
 #[test]

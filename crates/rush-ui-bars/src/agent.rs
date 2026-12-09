@@ -75,15 +75,12 @@ pub struct Of<'a> {
     pub saved_cwd: &'a str,
     /// The pointer is over its agent label.
     pub hover_label: bool,
-    /// How a room stands, said where an agent's connection is (roomConn):
-    /// Some for a room's row.
-    pub room: Option<Line>,
 }
 
 impl<'a> Of<'a> {
     /// Agent key's header, as known now; None when it's gone.
     pub fn read(m: &'a Model, key: &str) -> Option<Of<'a>> {
-        let a = crate::rooms::row_agent(m, key)?;
+        let a = crate::sess::agent(m, key)?;
         let sess = m.session.as_ref().filter(|v| v.key == key).map(|v| &v.sess);
         let c = crate::sess::peek_conn(m, key);
         // Only the project's files: not its memory or plans (bars.go:257,268).
@@ -114,10 +111,6 @@ impl<'a> Of<'a> {
                 .kept
                 .peek::<State>()
                 .is_some_and(|s| s.hover_label == key && !key.is_empty()),
-            room: key
-                .starts_with(crate::rooms::ROOM_KEY_PREFIX)
-                .then(|| m.room_of(key).map(rush_ui_social::rooms::room_conn))
-                .flatten(),
         })
     }
 
@@ -236,7 +229,10 @@ pub static SEGS: &[Seg] = &[
         about: "the folder it works in",
         draw: |x| {
             let o = of(x);
-            one(dim(folder(o.a, &o.a.root, o.live_cwd(), x.room)))
+            // The project it's in, in the header's brightest after its
+            // name (Rust-only: Go's was dim with the rest of the row, and
+            // which project a session was in took reading for).
+            one(spb(folder(o.a, &o.a.root, o.live_cwd(), x.room), TEXT))
         },
     },
     Seg {
@@ -261,7 +257,16 @@ pub static SEGS: &[Seg] = &[
             if md.is_empty() {
                 return Line::new();
             }
-            one(dim(pretty_model(md)))
+            // As the model picker and the agent's own namer say it
+            // ("Fable 5.2"), its long window after it as before
+            // (Rust-only: Go's PrettyModel said "fable 5.2" here).
+            let mut word = model_word(&x.m.reg, of(x).a.kind.as_str(), md);
+            if word == md {
+                word = pretty_model(md);
+            } else if md.contains("[1m]") {
+                word.push_str(" · 1M");
+            }
+            one(dim(word))
         },
     },
     Seg {
@@ -570,9 +575,6 @@ fn conn_words(o: &Of) -> Line {
     if o.hosted || o.sleeping {
         return Line::new();
     }
-    if let Some(r) = &o.room {
-        return r.clone();
-    }
     let a = o.a;
     if a.rush && !a.successor().is_empty() {
         return one(dim("retired · its successor carries on")); // Emeritus
@@ -867,7 +869,7 @@ pub fn head(m: &mut Model, rows: &mut [Line], w: usize) {
     let Some(key) = crate::sess::open_key(m) else {
         return;
     };
-    if rows.len() <= META_ROW || crate::rooms::row_agent(m, &key).is_none() {
+    if rows.len() <= META_ROW || crate::sess::agent(m, &key).is_none() {
         return; // gone: the Session says so
     }
     let hw = w.saturating_sub(3);
@@ -940,8 +942,14 @@ pub fn state_words(o: &Of, now: Ms) -> Line {
         } else {
             // time.Until(next).Round(time.Second)
             let left = (r.next - now + 500).div_euclid(1000) * 1000;
+            // Its time come, it's trying: Go's "in –" said nothing.
+            let when = if left > 0 {
+                format!("in {}", dur(left))
+            } else {
+                "now".to_string()
+            };
             one(sp(
-                format!("retrying · {} of {} in {}", r.attempt, r.max, dur(left)),
+                format!("retrying · {} of {} {when}", r.attempt, r.max),
                 YELLOW,
             ))
         };
@@ -967,11 +975,15 @@ pub fn state_words(o: &Of, now: Ms) -> Line {
     }
     if asks {
         // Asked in its last message, not on a card: the list has it
-        // under Needs you, so the pane says so rather than "idle".
-        return line([
-            spb("needs you", YELLOW),
-            sp(" · its last message asks", YELLOW),
-        ]);
+        // under Needs you, so the pane says so rather than "idle". One a
+        // run it started asks through it says who asks and what, not
+        // "its last message", which then asks nothing (Rust-only).
+        let why = if a.decides || a.job.needs.is_empty() {
+            " · its last message asks".to_string()
+        } else {
+            format!(" · {}", rush_core::tool::one_line(&a.job.needs))
+        };
+        return line([spb("needs you", YELLOW), sp(why, YELLOW)]);
     }
     // What its open conversation says it runs, the column beside it says
     // too: the two agree (Rust-only; Go said its host's word alone).

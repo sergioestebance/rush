@@ -8,7 +8,13 @@
 //!
 //! Nothing goes by itself: sizes are measured in the background, and only
 //! what you pick is cleaned.
-//! Ported from internal/bundled/clean/clean.go:1-574.
+//! Ported from internal/bundled/clean/clean.go:1-574. Rust-only: each kit
+//! answers disk.candidates with what it found that rush's disk engine
+//! (rush_fleet::disk) doesn't find itself, each with a kind, its sizes
+//! and facts (candidates); the engine's rules decide what goes, never the
+//! kit. A picked row whose clean is a removal goes through the engine's
+//! apply, which asks whether anything uses the path right before
+//! (engine_removed).
 
 pub mod fleet;
 mod kits;
@@ -16,15 +22,18 @@ mod reap;
 
 use std::collections::{BTreeMap, HashMap};
 use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
+use rush_fleet::disk;
 use rush_plugin::rpc::{Error, from_raw, no_method};
 use rush_plugin::{
-    Bundle, CleanupReport, CommandSpec, Conn, Ctx, EV_SESSION_STOPPED, EV_TURN_ENDED,
-    EV_TURN_STARTED, Manifest, Pick, PickAction, PickItem, Picked, Requires,
-    SERVICE_CLEANUP_REPORT, SettingSpec, UI_EVENTS, UI_NOTIFY, UiEvent,
+    Bundle, CleanupReport, CommandSpec, Conn, Ctx, DiskCandidate, DiskCandidates, DiskFacts,
+    EV_SESSION_STOPPED, EV_TURN_ENDED, EV_TURN_STARTED, Manifest, Pick, PickAction, PickItem,
+    Picked, Requires, SERVICE_CLEANUP_REPORT, SERVICE_DISK_CANDIDATES, SettingSpec, UI_EVENTS,
+    UI_NOTIFY, UiEvent,
 };
 use rush_state::Time;
 use rush_sys::proc;
@@ -89,8 +98,20 @@ pub(crate) struct Thing {
     pub does: String,
     /// A worktree it's in: it isn't cleaned while a session works there.
     pub in_dir: String,
+    /// What it is to the disk engine ("js.node-modules"): a candidate
+    /// the kit reports in disk.candidates when it has a path; "" for
+    /// what's no folder to remove (branches, git's objects) or what the
+    /// engine finds itself (targets, worktrees).
+    pub kind: String,
+    /// A session seen working in in_dir, by id; "" when none.
+    pub session: String,
     pub clean: Clean,
+    /// Its blocks on disk, every file counted once (Sizes::on_disk).
     pub size: i64,
+    /// What removing it would free: files with one link only.
+    pub freeable: u64,
+    /// When anything in it last changed, in Unix milliseconds.
+    pub mtime: Option<i64>,
 }
 
 impl Thing {
@@ -107,9 +128,25 @@ impl Thing {
             meta: String::new(),
             does: does.into(),
             in_dir: String::new(),
+            kind: String::new(),
+            session: String::new(),
             clean,
             size: 0,
+            freeable: 0,
+            mtime: None,
         }
+    }
+
+    /// Reported to the disk engine as a candidate of kind.
+    pub fn kind(mut self, kind: &str) -> Thing {
+        self.kind = kind.into();
+        self
+    }
+
+    /// The session seen working in its worktree.
+    pub fn of_session(mut self, id: impl Into<String>) -> Thing {
+        self.session = id.into();
+        self
     }
 
     pub fn at(mut self, path: impl Into<String>) -> Thing {
@@ -156,7 +193,10 @@ impl Kit {
                 ..Default::default()
             },
             settings: self.settings.clone(),
-            provides: vec![SERVICE_CLEANUP_REPORT.into()],
+            provides: vec![
+                SERVICE_CLEANUP_REPORT.into(),
+                SERVICE_DISK_CANDIDATES.into(),
+            ],
             ..crate::manifest(self.name, "machine", self.about, 128)
         }
     }
@@ -177,6 +217,8 @@ struct State {
     /// when it measures next
     due: Option<Instant>,
     measuring: bool,
+    /// when everything is measured again; None when it's due now
+    full_due: Option<Instant>,
     /// things being cleaned
     busy: std::collections::HashSet<String>,
     /// when it last said worktrees can be reaped
@@ -193,6 +235,7 @@ struct App {
 }
 
 fn run(k: &'static Kit, s: UnixStream) -> Result<(), String> {
+    as_the_user();
     let (ctx, cancel) = Ctx::background().with_cancel();
     let a = Arc::new(App {
         k,
@@ -268,6 +311,11 @@ impl App {
                 if input.service == SERVICE_CLEANUP_REPORT {
                     return crate::answer(&self.report());
                 }
+                if input.service == SERVICE_DISK_CANDIDATES {
+                    let things = self.lock().things.clone();
+                    let home = std::env::var("HOME").unwrap_or_default();
+                    return crate::answer(&candidates(&things, &home));
+                }
                 Err(no_method(method))
             }
             "ui.picked" => {
@@ -301,14 +349,19 @@ impl App {
         let fresh = st.seen.get(&s.id).is_none_or(|was| was.cwd != s.cwd);
         st.seen.insert(s.id.clone(), s);
         if fresh && !st.measuring {
-            // A folder came in: what's in it is worth measuring soon.
-            self.soon(&mut st);
+            // A folder came in: what's in it is worth measuring soon, and
+            // only it: what was sized waits for the next full measure.
+            self.soon(&mut st, false);
         }
     }
 
-    /// Measures again soon. Under the lock.
-    fn soon(&self, st: &mut State) {
-        st.measured = None;
+    /// Measures again soon: everything when full, else only folders not
+    /// sized yet. Under the lock.
+    fn soon(&self, st: &mut State, full: bool) {
+        if full {
+            st.measured = None;
+            st.full_due = None;
+        }
         let soon = Instant::now() + MEASURE_SOON;
         st.due = Some(st.due.map_or(soon, |d| d.min(soon)));
         self.wake.notify_all();
@@ -323,6 +376,8 @@ impl App {
     /// first seen. It sleeps until a measure is due, as Go's ticker would
     /// find it, without waking in between.
     fn run_loop(&self, conn: &Conn) {
+        // Measuring is housekeeping: off the performance cores.
+        rush_sys::qos::background();
         let mut st = self.lock();
         loop {
             if st.done {
@@ -344,28 +399,31 @@ impl App {
         }
     }
 
+    /// Measures what it keeps: everything when a full measure is due,
+    /// else only the folders it hasn't sized yet. The walks are paced.
     fn measure(&self, conn: &Conn) {
-        {
+        let (full, prev) = {
             let mut st = self.lock();
             if st.measuring {
                 return;
             }
             st.measuring = true;
             st.due = None;
-        }
+            let full = st.full_due.is_none_or(|d| Instant::now() >= d);
+            (full, if full { Vec::new() } else { st.things.clone() })
+        };
         let mut things = (self.k.things)(&self.ctx, &self.sessions());
-        for t in &mut things {
-            if !t.path.is_empty() {
-                t.size = fleet::disk_usage(&t.path);
-            }
-        }
+        size_things(&mut things, &prev, &mut sizes_background);
         let text = {
             let mut st = self.lock();
             let now = Time::now();
             st.things = things;
             st.measured = Some(now);
             st.measuring = false;
-            st.due = Some(Instant::now() + MEASURE_EVERY);
+            if full {
+                st.full_due = Some(Instant::now() + MEASURE_EVERY);
+            }
+            st.due = st.full_due;
             let text = reap_notice(&st.things, st.said, now);
             if !text.is_empty() {
                 st.said = Some(now);
@@ -461,12 +519,12 @@ impl App {
         let freed = if t.path.is_empty() {
             0
         } else {
-            t.size - fleet::disk_usage(&t.path)
+            t.size - sizes(Path::new(&t.path)).on_disk as i64
         };
         {
             let mut st = self.lock();
             st.busy.remove(id);
-            self.soon(&mut st); // measure again, soon
+            self.soon(&mut st, true); // measure everything again, soon
         }
         let said = match got {
             Err(e) => format!("{}: {e}", t.title),
@@ -729,23 +787,213 @@ pub(crate) fn ran(dir: &str, name: &'static str, args: &[&str]) -> Clean {
     })
 }
 
-/// A Clean that deletes a folder.
-pub(crate) fn removed(path: &str) -> Clean {
-    let path = path.to_string();
-    Arc::new(move |_| match std::fs::remove_dir_all(&path) {
-        Ok(()) => Ok(String::new()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
-        Err(e) => Err(rush_plugin::gopath::os_err(
-            "unlinkat",
-            std::path::Path::new(&path),
-            &e,
-        )),
+/// A Clean that removes a folder of kind (a candidate's, or
+/// disk::CARGO_TARGET) through the disk engine's apply: asked whether
+/// anything uses it right before, and gone only on no, through
+/// sweep::remove_tree, which refuses what rush never touches. The kit
+/// deletes nothing itself.
+pub(crate) fn removed(path: &str, kind: &str) -> Clean {
+    engine_removed(
+        path,
+        kind,
+        disk::How::Remove,
+        "picked in the clean-up list".into(),
+    )
+}
+
+/// A Clean that does one act through the disk engine's apply, asking
+/// disk::in_use right before.
+pub(crate) fn engine_removed(path: &str, kind: &str, how: disk::How, why: String) -> Clean {
+    let act = disk::Act {
+        rule: "picked".into(),
+        path: PathBuf::from(path),
+        kind: kind.into(),
+        why,
+        bytes: 0,
+        how,
+    };
+    Arc::new(move |_| disk::apply(&act, &disk::in_use).map(|_| String::new()))
+}
+
+/// A folder's sizes, and when anything in it last changed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Sizes {
+    /// Its blocks on disk, each file counted once however many links it
+    /// has in it.
+    pub on_disk: u64,
+    /// What removing it would free: the blocks of files with no other
+    /// link.
+    pub freeable: u64,
+    /// The newest modified time in it, in Unix milliseconds; None when
+    /// it isn't there.
+    pub newest: Option<i64>,
+}
+
+/// Sizes each thing that has a path: as prev had it at the same path,
+/// else by measure. An empty prev measures them all.
+pub(crate) fn size_things(
+    things: &mut [Thing],
+    prev: &[Thing],
+    measure: &mut dyn FnMut(&Path) -> Sizes,
+) {
+    for t in things.iter_mut().filter(|t| !t.path.is_empty()) {
+        if let Some(p) = prev.iter().find(|p| p.path == t.path) {
+            (t.size, t.freeable, t.mtime) = (p.size, p.freeable, p.mtime);
+            continue;
+        }
+        let s = measure(Path::new(&t.path));
+        t.size = s.on_disk as i64;
+        t.freeable = s.freeable;
+        t.mtime = s.newest;
+    }
+}
+
+/// path's Sizes, in one walk, links not followed.
+pub(crate) fn sizes(path: &Path) -> Sizes {
+    sizes_with(path, &mut || {})
+}
+
+/// path's Sizes at the background pace (rush_fleet::paced): what the
+/// measures nobody waits on use.
+fn sizes_background(path: &Path) -> Sizes {
+    rush_fleet::paced(|step| sizes_with(path, step))
+}
+
+/// sizes, calling step before each entry it looks at.
+fn sizes_with(path: &Path, step: &mut dyn FnMut()) -> Sizes {
+    use std::os::unix::fs::MetadataExt;
+    let mut s = Sizes::default();
+    let mut linked = std::collections::HashSet::new();
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(p) = stack.pop() {
+        step();
+        let Ok(m) = std::fs::symlink_metadata(&p) else {
+            continue;
+        };
+        let at = m.mtime() * 1000 + m.mtime_nsec() / 1_000_000;
+        s.newest = Some(s.newest.map_or(at, |n| n.max(at)));
+        let blocks = m.blocks() * 512;
+        if m.is_dir() {
+            s.on_disk += blocks;
+            if let Ok(rd) = std::fs::read_dir(&p) {
+                stack.extend(rd.flatten().map(|e| e.path()));
+            }
+        } else if m.nlink() <= 1 {
+            s.on_disk += blocks;
+            s.freeable += blocks;
+        } else if linked.insert((m.dev(), m.ino())) {
+            s.on_disk += blocks;
+        }
+    }
+    s
+}
+
+/// Whether the disk engine finds path itself, under one of its built-in
+/// cache-dir rules' folders (~ as home): a kit leaves those out of its
+/// candidates, or one folder would be two.
+pub(crate) fn engine_finds(path: &str, home: &str) -> bool {
+    let home = home.trim_end_matches('/');
+    disk::built_in_rules().iter().any(|r| match &r.kind {
+        disk::Kind::CacheDir { path: p, .. } if !p.is_empty() => {
+            let p = match p.strip_prefix("~/") {
+                Some(rest) if !home.is_empty() => format!("{home}/{rest}"),
+                Some(_) => return false,
+                None => p.clone(),
+            };
+            path == p || path.starts_with(&format!("{p}/"))
+        }
+        _ => false,
     })
+}
+
+/// A kit's disk.candidates answer: each thing it measured with a kind and
+/// an absolute path, but those the engine finds itself (engine_finds),
+/// with its sizes and facts. Whether anything uses it is left unknown:
+/// the engine asks right before a removal.
+pub(crate) fn candidates(things: &[Thing], home: &str) -> DiskCandidates {
+    DiskCandidates {
+        candidates: things
+            .iter()
+            .filter(|t| !t.kind.is_empty() && t.path.starts_with('/'))
+            .filter(|t| !engine_finds(&t.path, home))
+            .map(|t| DiskCandidate {
+                path: t.path.clone(),
+                kind: t.kind.clone(),
+                why: t.title.clone(),
+                bytes_on_disk: t.size.max(0) as u64,
+                bytes_freeable: t.freeable,
+                facts: DiskFacts {
+                    mtime: t.mtime,
+                    session: t.session.clone(),
+                    worktree: t.in_dir.clone(),
+                    ..DiskFacts::default()
+                },
+            })
+            .collect(),
+    }
 }
 
 /// Whether path is a folder.
 pub(crate) fn is_dir(path: &str) -> bool {
     !path.is_empty() && std::fs::metadata(path).is_ok_and(|m| m.is_dir())
+}
+
+/// The clean-ups run as you, not as a plugin: the broker gives a plugin
+/// its data folder for HOME and /usr/bin:/bin for PATH, so they looked for
+/// caches in the wrong folder and couldn't find kache in ~/.cargo/bin.
+/// HOME is the account's, from the password file, and PATH has
+/// user_path's folders. Set before any thread starts.
+fn as_the_user() {
+    let Some(home) = account_home() else {
+        return;
+    };
+    let path = user_path(&home, &std::env::var("PATH").unwrap_or_default());
+    // SAFETY: called first thing in run, before the plugin starts a thread.
+    unsafe {
+        std::env::set_var("HOME", &home);
+        std::env::set_var("PATH", path);
+    }
+}
+
+/// The home folder of the account this runs as, from the password file.
+fn account_home() -> Option<String> {
+    // SAFETY: getpwuid returns static storage or null; read at once.
+    unsafe {
+        let pw = libc::getpwuid(libc::getuid());
+        if pw.is_null() || (*pw).pw_dir.is_null() {
+            return None;
+        }
+        let dir = std::ffi::CStr::from_ptr((*pw).pw_dir).to_string_lossy();
+        (!dir.is_empty()).then(|| dir.into_owned())
+    }
+}
+
+/// path with the system's sbin folders and where your tools install
+/// themselves (cargo, go, bun, ~/.local/bin, Homebrew) after it, each once.
+pub(crate) fn user_path(home: &str, path: &str) -> String {
+    let mut out: Vec<String> = path
+        .split(':')
+        .filter(|d| !d.is_empty())
+        .map(String::from)
+        .collect();
+    let more = [
+        "/usr/bin".to_string(),
+        "/bin".into(),
+        "/usr/sbin".into(),
+        "/sbin".into(),
+        format!("{home}/.cargo/bin"),
+        format!("{home}/go/bin"),
+        format!("{home}/.bun/bin"),
+        format!("{home}/.local/bin"),
+        "/opt/homebrew/bin".into(),
+        "/usr/local/bin".into(),
+    ];
+    for d in more {
+        if !out.contains(&d) {
+            out.push(d);
+        }
+    }
+    out.join(":")
 }
 
 /// A folder under the user's cache folder (os.UserCacheDir).

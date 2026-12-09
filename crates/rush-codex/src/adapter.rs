@@ -16,12 +16,12 @@ use std::process::Command;
 use std::sync::Arc;
 
 use rush_core::adapter::{
-    self, Account, Accounts, Adapter, ChildFinder, Choice, Choices, Chooser, Conn, Discoverer,
-    Driver, Feature, Features, HarnessSettings, HistoryFollower, HistoryReader,
-    HistoryTailBeforeReader, Keyed, Kind, Level, LoginHinter, Made, Media, MediaReader,
-    ModelLister, OwnEdit, OwnSettings, Profile, Programmer, ProjectFolderer, Published, Publisher,
-    QuotaSource, ResetSpender, Session, SignInDone, Sink, Spawnable, Speaker, StartOptions,
-    Support, TailReader,
+    self, Account, Accounts, Adapter, Adopter, ChildFinder, Choice, Choices, Chooser, Conn,
+    Discoverer, Driver, Feature, Features, HarnessSettings, HistoryFollower, HistoryReader,
+    HistoryTailBeforeReader, HistoryWindow, Keyed, Kind, Level, LoginHinter, Made, Media,
+    MediaReader, ModelLister, OwnEdit, OwnSettings, Profile, Programmer, ProjectFolderer,
+    Published, Publisher, QuotaSource, ResetSpender, Session, SignInDone, Sink, Spawnable, Speaker,
+    StartOptions, Support, TailReader,
 };
 use rush_core::event::Event;
 use rush_core::time::Ms;
@@ -70,6 +70,13 @@ impl Codex {
             installed: Arc::new(installed),
             heads: Heads::default(),
         }
+    }
+
+    /// How many rollouts (and session indexes) its past and live listings
+    /// have opened and read, in all: listing an unchanged tree again
+    /// reads none.
+    pub fn past_reads(&self) -> u64 {
+        self.heads.reads()
     }
 
     fn home_dir(&self) -> Option<String> {
@@ -209,10 +216,12 @@ impl Adapter for Codex {
     rush_core::has!(
         discoverer: Discoverer,
         driver: Driver,
+        adopter: Adopter,
         history_reader: HistoryReader,
         history_follower: HistoryFollower,
         tail_reader: TailReader,
         history_tail_before_reader: HistoryTailBeforeReader,
+        history_window: HistoryWindow,
         quota_source: QuotaSource,
         reset_spender: ResetSpender,
         accounts: Accounts,
@@ -273,6 +282,9 @@ impl Discoverer for Codex {
     fn past(&self, p: &Profile) -> Vec<Session> {
         self.heads.past(p)
     }
+    fn changed(&self, p: &Profile, paths: Option<&[std::path::PathBuf]>) {
+        self.heads.changed(p, paths);
+    }
 }
 
 impl Driver for Codex {
@@ -294,6 +306,19 @@ impl Driver for Codex {
         flags.append(&mut o.flags);
         o.flags = flags;
         Ok(Box::new(conn::start(o, sink)?))
+    }
+}
+
+impl Adopter for Codex {
+    /// Takes up the app-server a host passed to itself across an exec onto
+    /// a newer rush, its thread running on (Rust-only).
+    fn adopt(
+        &self,
+        o: StartOptions,
+        u: adapter::Upgrade,
+        sink: Arc<dyn Sink>,
+    ) -> adapter::Result<Box<dyn Conn>> {
+        Ok(Box::new(conn::adopt(o, u, sink)?))
     }
 }
 
@@ -378,6 +403,17 @@ impl HistoryTailBeforeReader for Codex {
     }
 }
 
+impl HistoryWindow for Codex {
+    fn history_window(
+        &self,
+        s: &Session,
+        from: u64,
+        end: u64,
+    ) -> adapter::Result<Vec<(u64, Vec<Event>)>> {
+        history::window(s, from, end)
+    }
+}
+
 impl QuotaSource for Codex {
     /// The limits of the account p is signed in to.
     fn quota(&self, p: &Profile, _: &Account) -> adapter::Result<usage::Quota> {
@@ -407,6 +443,9 @@ impl Accounts for Codex {
     }
     fn forget(&self, a: &Account) -> adapter::Result<()> {
         accounts::forget(a)
+    }
+    fn keep_fresh(&self, profiles: &[Profile], a: &Account) -> adapter::Result<bool> {
+        crate::fresh::keep_fresh(profiles, a)
     }
 }
 

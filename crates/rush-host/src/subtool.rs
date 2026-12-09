@@ -24,9 +24,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::agentmatch::{find, no_agent};
-use crate::agents::{
-    Pick, WORK_PROMPT, catalogue_of, own_def, picks, session_picks, start_catalogue_of,
-};
+use crate::agents::{Pick, WORK_PROMPT, picks, session_picks, start_catalogue_of};
 use crate::client::{deliver, deliver_how, read_config, read_info, spawn};
 use crate::events::{clip, log_event};
 use crate::paths::dir;
@@ -81,19 +79,14 @@ pub struct ResultInput {
     pub wait: i64,
 }
 
-/// What answer_agent is asked.
-#[derive(Clone, Debug, Default)]
-pub struct AnswerInput {
-    pub id: String,
-    /// The request's id (Info.asking's).
-    pub request: String,
-    pub allow: bool,
-    /// Why it's denied, for the agent.
-    pub reason: String,
-}
+/// A tier pick's held place (native::hold_pick), let go when dropped.
+struct Hold(u64);
 
-/// What a denied agent is told when the caller gives no reason.
-const DENIED: &str = "The agent that started you denied this. Do the task another way, or say what you'd need and why.";
+impl Drop for Hold {
+    fn drop(&mut self) {
+        crate::native::release(self.0);
+    }
+}
 
 /// What agent_send is asked.
 #[derive(Clone, Debug, Default)]
@@ -133,18 +126,17 @@ impl SubAgents {
         &self.parent
     }
 
+    /// The agents they reach.
+    pub fn reg(&self) -> &Registry {
+        &self.reg
+    }
+
     /// Whether no one watches the session in rush (Config.headless).
     pub fn headless(&self) -> bool {
         self.headless
     }
 
-    /// Whether p is one of the session's own subagent types (agent_defs),
-    /// which its Agent tool starts rather than spawn_agent.
-    fn own(&self, p: &Pick) -> bool {
-        self.reg.reads_as_claude(&self.kind) && own_def(p, &self.kind)
-    }
-
-    fn leader(&self) -> String {
+    pub(crate) fn leader(&self) -> String {
         self.reg.harness_of(&self.kind).0
     }
 
@@ -168,11 +160,10 @@ impl SubAgents {
         drop_view(&self.parent, name)
     }
 
-    /// The agents spawn_agent can start, a line each (agents::catalogue_of).
+    /// The agents spawn_agent can start, a line each, and the tiers
+    /// (native::catalogue).
     pub fn catalogue(&self) -> String {
-        catalogue_of(&self.reg, picks(&self.reg, &self.leader()), &|p| {
-            self.own(p)
-        })
+        crate::native::catalogue(&crate::native::offers(&self.reg, &self.kind))
     }
 
     /// The agents start_agent starts that spawn_agent doesn't list (Claude
@@ -194,8 +185,21 @@ impl SubAgents {
             return Err("spawn_agent needs a prompt: the whole task".into());
         }
         let ps = picks(&self.reg, &self.leader());
-        let (p, model) = self.choose(&ps, &input.agent, &input.model)?;
+        // A tier ("top", "quick long-context") is a model rush picks, its
+        // place held so calls made at once spread across providers.
+        let mut hold = None;
+        let (p, model) = match self.tier(&ps, &input.agent, &input.model)? {
+            Some((p, token)) => {
+                hold = Some(Hold(token));
+                (p, String::new())
+            }
+            None => self.choose(&ps, &input.agent, &input.model)?,
+        };
         let mut cfg = self.config(&p, &model, &input.prompt, &input.effort, false)?;
+        if hold.is_some() {
+            // The card, the list and the board say the model it ran.
+            cfg.meta.insert("spawnLabel".into(), p.name.clone());
+        }
         if !input.step.is_empty() {
             cfg.meta.insert("spawnStep".into(), input.step.clone()); // the call that asked: the UI draws it there
         }
@@ -227,12 +231,50 @@ impl SubAgents {
             }
         };
         if input.background {
+            if let Some(h) = hold.take() {
+                // Held until its first answer is in.
+                crate::native::started(h.0, &started.id);
+                std::mem::forget(h);
+            }
             return Ok(format!(
                 "{} started in the background as agent {}. Its answer is sent to you as a message when it finishes; agent_result with this id asks sooner.",
                 p.name, started.id
             ));
         }
-        await_answer(&self.reg, &started.id, &self.parent, since, FOREGROUND)
+        let out = await_answer(&self.reg, &started.id, &self.parent, since, FOREGROUND);
+        if hold.is_none() {
+            return out;
+        }
+        // Which model the tier ran on, said first.
+        match out {
+            Ok(t) => Ok(format!("{}: {t}", p.name)),
+            Err(e) => Err(format!("{}: {e}", p.name)),
+        }
+    }
+
+    /// The model a tier the call names runs on ("top", "quick
+    /// long-context"), named "top · astra", and its held place; None when
+    /// it names no tier, or names a model too.
+    fn tier(&self, ps: &[Pick], name: &str, model: &str) -> Result<Option<(Pick, u64)>, String> {
+        if !model.trim().is_empty() {
+            return Ok(None);
+        }
+        let Some((tier, traits)) = rush_core::adapter::others::tier_query(name) else {
+            return Ok(None);
+        };
+        let cfg = rush_state::Store::load().config;
+        let offers = crate::native::offers_of(&self.reg, &cfg, &self.kind, ps.to_vec());
+        let cands = crate::native::candidates(&self.reg, &cfg, &offers, &crate::native::readings());
+        let Some((i, token)) = crate::native::hold_pick(&self.parent, &cands, tier, &traits) else {
+            return Err(crate::native::no_tier(tier, &traits, &cands));
+        };
+        let mut p = offers[i].pick.clone();
+        p.name = format!(
+            "{} · {}",
+            rush_core::adapter::others::tier_name(tier, &traits),
+            p.name
+        );
+        Ok(Some((p, token)))
     }
 
     /// Starts an agent on in.prompt as a session of its own beside the
@@ -283,7 +325,12 @@ impl SubAgents {
 
     /// The agent a call names, on the model it runs, once it may take
     /// work.
-    fn choose(&self, ps: &[Pick], name: &str, model: &str) -> Result<(Pick, String), String> {
+    pub(crate) fn choose(
+        &self,
+        ps: &[Pick],
+        name: &str,
+        model: &str,
+    ) -> Result<(Pick, String), String> {
         let Some((p, model)) = find(&self.reg, ps, name, model) else {
             return Err(no_agent(&self.reg, name, model, ps));
         };
@@ -372,7 +419,7 @@ impl SubAgents {
     }
 
     /// Readies cfg's agent k to run it, signed in.
-    fn use_agent(&self, cfg: &mut Config, k: &str) -> Result<(), String> {
+    pub(crate) fn use_agent(&self, cfg: &mut Config, k: &str) -> Result<(), String> {
         cfg.use_agent(&self.reg, k)?;
         let _ = crate::kind::sign_in_if_out(&self.reg, k, &cfg.account);
         Ok(())
@@ -383,41 +430,11 @@ impl SubAgents {
     pub fn result(&self, input: &ResultInput) -> Result<String, String> {
         self.mine(&input.id)?;
         let wait = Duration::from_secs(input.wait.clamp(0, 600) as u64);
-        self.follow(&input.id, wait, "")
+        self.follow(&input.id, wait)
     }
 
-    /// Answers what agent in.id asks to be allowed, then waits for it as
-    /// spawn_agent does. Rust-only: the caller, whose own permissions
-    /// judge the call, answers for the agent it started, as the user can.
-    pub fn answer(&self, input: &AnswerInput) -> Result<String, String> {
-        self.mine(&input.id)?;
-        let info = read_info(&input.id).map_err(|e| format!("no agent {}: {e}", input.id))?;
-        let Some(ask) = info.asking.iter().find(|a| a.id == input.request) else {
-            return Err(format!(
-                "agent {} isn't asking {} now: it was answered, or it never asked it. agent_result says how it stands.",
-                input.id,
-                crate::reload::go_quote(&input.request)
-            ));
-        };
-        let c = crate::client::Client::dial(&input.id).map_err(|e| e.to_string())?;
-        let sent = if input.allow {
-            c.allow(&ask.id, None, false)
-        } else {
-            let why = input.reason.trim();
-            c.deny(&ask.id, if why.is_empty() { DENIED } else { why }, false)
-        };
-        sent.map_err(|e| e.to_string())?;
-        log_event(
-            &input.id,
-            "permission-auto",
-            json!({"reason": "parent", "answer": if input.allow { "allow" } else { "deny" }, "by": self.parent, "id": ask.id, "call": clip(&ask.call)}),
-        );
-        self.follow(&input.id, FOREGROUND, &ask.id)
-    }
-
-    /// Waits up to wait for agent id, past the request answered just now,
-    /// and says how it stands.
-    fn follow(&self, id: &str, wait: Duration, answered: &str) -> Result<String, String> {
+    /// Waits up to wait for agent id, and says how it stands.
+    fn follow(&self, id: &str, wait: Duration) -> Result<String, String> {
         // Waited on here, its answer comes here: the message it would also
         // send is held back, and owed again only if this wait ends without
         // it.
@@ -426,7 +443,7 @@ impl SubAgents {
         if owed {
             let _ = report(id, "");
         }
-        let (out, done) = wait_for(&self.reg, id, &self.parent, Time::default(), wait, answered);
+        let (out, done) = wait_for(&self.reg, id, &self.parent, Time::default(), wait);
         if owed && !done && !report_path(id).exists() {
             let _ = report(id, &self.parent);
         }
@@ -591,7 +608,7 @@ pub fn await_answer(
     since: Time,
     wait: Duration,
 ) -> Result<String, String> {
-    wait_for(reg, id, parent, since, wait, "").0
+    wait_for(reg, id, parent, since, wait).0
 }
 
 /// await_answer, saying too whether the turn's answer was given (Go's
@@ -604,7 +621,6 @@ fn wait_for(
     parent: &str,
     since: Time,
     wait: Duration,
-    answered: &str,
 ) -> (Result<String, String>, bool) {
     let name_of = |id: &str| match read_config(id) {
         Ok(c) => format!("{} ({id})", agent_name(reg, &migrated(&c.kind).0)),
@@ -628,16 +644,7 @@ fn wait_for(
             w.watch(&[dir(&cur)]);
             continue;
         }
-        let (r, done) = wait_once(
-            reg,
-            &cur,
-            parent,
-            since,
-            deadline,
-            answered,
-            &name_of(&cur),
-            &w,
-        );
+        let (r, done) = wait_once(reg, &cur, parent, since, deadline, &name_of(&cur), &w);
         let Some(r) = r else { continue };
         let r = match r {
             Ok(s) => Ok(format!("{handed}{s}")),
@@ -649,14 +656,12 @@ fn wait_for(
 
 /// One look at agent id for wait_for, waiting on w a while when it's
 /// still at work: None to look again, else what wait_for says.
-#[allow(clippy::too_many_arguments)]
 fn wait_once(
     reg: &Registry,
     id: &str,
     parent: &str,
     since: Time,
     deadline: Instant,
-    answered: &str,
     name: &str,
     w: &rush_sys::fswait::Watcher,
 ) -> (Option<Result<String, String>>, bool) {
@@ -702,13 +707,7 @@ fn wait_once(
             false,
         );
     }
-    let asks: Vec<_> = info.asking.iter().filter(|a| a.id != answered).collect();
-    if !asks.is_empty() {
-        return (Some(Ok(asking(name, id, &asks))), false);
-    }
-    // Blocked on the one just answered: it's on its way to the agent.
-    let on_answered = !info.asking.is_empty();
-    if info.state == "blocked" && !info.needs.is_empty() && !on_answered {
+    if info.state == "blocked" && !info.needs.is_empty() {
         return (
             Some(Ok(format!(
                 "{name} is waiting for the user to allow {}. Ask again with agent_result and wait_seconds once they have.",
@@ -733,21 +732,6 @@ fn wait_once(
     }
     w.wait(None, Some((deadline - now).min(Duration::from_secs(5))));
     (None, false)
-}
-
-/// What agent id asks to be allowed, for the caller to answer.
-fn asking(name: &str, id: &str, asks: &[&crate::wire::Asking]) -> String {
-    let mut out = format!("{name} asks to be allowed to go on:\n");
-    for a in asks {
-        out += &format!("\nrequest {}: {}\n", a.id, a.call);
-        if !a.reason.is_empty() {
-            out += &format!("why: {}\n", a.reason);
-        }
-    }
-    out += &format!(
-        "\nAnswer it with answer_agent (id {id}, the request, allow true or false, and a reason when you deny it): judge it as you would the same step of your own. The user can answer it in rush too; it waits until one of you does."
-    );
-    out
 }
 
 /// t as the local clock's 15:04.
@@ -1237,11 +1221,10 @@ mod tests {
         );
     }
 
-    /// Rust-only: what a spawned agent asks to be allowed reaches the
-    /// caller whole, with the request's id; once the caller answers it,
-    /// waiting goes on past it; a request no longer asked is refused.
+    /// What a spawned agent asks to be allowed is the user's to answer:
+    /// its caller is told it waits on them, and to ask again.
     #[test]
-    fn the_caller_reads_and_answers_what_its_agent_asks() {
+    fn the_caller_is_told_its_agent_waits_on_the_user() {
         let _home = Home::new();
         let sa = SubAgents {
             reg: Registry::new(),
@@ -1280,39 +1263,11 @@ mod tests {
                 wait: 0,
             })
             .unwrap();
-        for want in [
-            "asks to be allowed",
-            "request call_1: Bash: kill -TERM 79335;\npython3 helper.py",
-            "why: stop the stalled helper",
-            &format!("answer_agent (id {id}"),
-        ] {
-            assert!(got.contains(want), "{want:?} in {got}");
-        }
-        // Answered, it's on its way: no ask, and not the user's either.
-        let (got, done) = wait_for(
-            &sa.reg,
-            id,
-            "caller01",
-            Time::default(),
-            Duration::ZERO,
-            "call_1",
-        );
-        let got = got.unwrap();
-        assert!(!done && got.contains("still working"), "{got}");
-
-        let ask = |request: &str| AnswerInput {
-            id: id.into(),
-            request: request.into(),
-            allow: true,
-            reason: String::new(),
-        };
         assert!(
-            sa.answer(&ask("call_9"))
-                .unwrap_err()
-                .contains("isn't asking")
+            got.contains("is waiting for the user to allow Bash kill -TERM 79335;")
+                && got.contains("agent_result"),
+            "{got}"
         );
-        let mut other = ask("call_1");
-        other.id = "nobody01".into();
-        assert!(sa.answer(&other).unwrap_err().contains("no agent"));
+        assert!(!got.contains("answer_agent"), "{got}");
     }
 }

@@ -124,6 +124,9 @@ pub fn show_view(m: &mut Model, key: &str, name: &str) -> bool {
         return false;
     };
     let c = conn(m, key);
+    if c.vs.view != i {
+        rush_ui_base::usage::opened("view", name);
+    }
     c.vs.view = i;
     c.vs.top = 0;
     c.vs.free = None;
@@ -215,11 +218,7 @@ pub fn tab_stat(m: &mut Model, key: &str, v: &str) -> Line {
             l
         }
         "memory" => {
-            let mem = super::changes::own_changes(m, key).0;
-            if mem.is_empty() {
-                return Line::new();
-            }
-            let (a, d) = super::changes::change_stat(&mem);
+            let (a, d) = super::changes::memory_stat(m, key);
             super::changes::add_del(a, d)
         }
         _ => Line::new(),
@@ -269,7 +268,7 @@ pub fn head(m: &mut Model, rows: &mut [Line], w: usize) {
     let Some(key) = open_key(m) else {
         return;
     };
-    if rows.len() < HEAD_H || crate::rooms::row_agent(m, &key).is_none() {
+    if rows.len() < HEAD_H || crate::sess::agent(m, &key).is_none() {
         return; // gone: the frame says so
     }
     let hw = w.saturating_sub(3);
@@ -393,7 +392,7 @@ pub fn head_last(m: &mut Model, rows: &mut [Line], w: usize) {
     let Some(key) = open_key(m) else {
         return;
     };
-    if rows.len() < HEAD_H || crate::rooms::row_agent(m, &key).is_none() {
+    if rows.len() < HEAD_H || crate::sess::agent(m, &key).is_none() {
         return;
     }
     let crumb = super::subpane::child_crumb(m, rows, w).unwrap_or_default();
@@ -636,7 +635,7 @@ fn act(m: &mut Model, key: &str, name: &str, s: &str) -> Out {
         show_view(m, key, "memory");
         return Out::Draw;
     }
-    if name == "changes" && (sel.starts_with("chg:") || sel.starts_with("tree:")) {
+    if name == "changes" && super::changes::opens(&sel) {
         let c = conn(m, key);
         let open = c.vs.open.get(&sel).copied().unwrap_or(false);
         c.vs.open.insert(sel, s == "right" || !open);
@@ -650,12 +649,8 @@ fn act(m: &mut Model, key: &str, name: &str, s: &str) -> Out {
 /// in sight, the row picked among them.
 pub fn body(m: &mut Model, w: usize, rows: usize) -> Option<Vec<Line>> {
     let key = open_key(m)?;
-    crate::rooms::row_agent(m, &key)?;
+    crate::sess::agent(m, &key)?;
     let name = view_name(m, &key);
-    // A room's conversation is its log, drawn as the room's own.
-    if name == "conversation" && m.agents.iter().all(|a| a.key != key) {
-        return None;
-    }
     conn(m, &key).vs.rows = rows;
     if name != "conversation" {
         conn(m, &key).vs.menu = None;
@@ -769,6 +764,11 @@ pub fn body(m: &mut Model, w: usize, rows: usize) -> Option<Vec<Line>> {
         .map(|(l, r)| {
             if lit(r.as_str()) {
                 hover_line(l.clone(), w)
+            } else if !sel.is_empty() && *r == sel {
+                // The cursor's bar, as on every picked row.
+                let mut l = l.clone();
+                super::conversation::cursor_mark(&mut l, true);
+                l
             } else {
                 l.clone()
             }

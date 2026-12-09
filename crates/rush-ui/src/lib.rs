@@ -11,7 +11,7 @@
 pub use rush_ui_base::{
     accounts, agentry, attached, away, barfind, bridge, changes, config, finish, frame, host,
     imagerefs, jobprocs, keybind, landing, lead, list, look, mention, meters, overlay, paint,
-    pastes, plan, predict, rooms, search, sess, shells, sidecol, spawns, split, startdir, style,
+    pastes, plan, predict, search, sess, shells, sidecol, spawns, split, startdir, style,
     turnwants, update, worker,
 };
 use rush_ui_base::{chores, listcache, model, session};
@@ -35,7 +35,6 @@ use std::io;
 
 use rush_draw::{Headless, Key, KeyMods, Loop, Term};
 
-use crate::screens::social::rooms::ModelRooms;
 use crate::screens::social::services::ModelReload;
 
 pub use model::Model;
@@ -70,9 +69,20 @@ pub fn run_with(version: &str, setup: impl FnOnce(&mut Model)) -> io::Result<Opt
 /// The view of one rush-mode session alone (`rush open <id>`, Go's
 /// NewHosted and openHosted, cmd/rush/session.go:795-818): no list
 /// unless ctrl+6 shows it, and only ctrl+q quits (hosted.rs). It isn't
-/// listed for `rush reload`, as Go's isn't.
-pub fn run_hosted(version: &str, id: &str, setup: impl FnOnce(&mut Model)) -> io::Result<()> {
-    run_model(version, Some(id), setup).map(|_| ())
+/// listed for `rush reload`, as Go's isn't. bare cuts it down to the
+/// session's conversation, its box and its own agents (`--bare`,
+/// hosted.rs's bare).
+pub fn run_hosted(
+    version: &str,
+    id: &str,
+    bare: bool,
+    setup: impl FnOnce(&mut Model),
+) -> io::Result<()> {
+    run_model(version, Some(id), |m| {
+        hosted::set_bare(m, bare);
+        setup(m);
+    })
+    .map(|_| ())
 }
 
 fn run_model(
@@ -386,11 +396,16 @@ pub fn render(
     m.cfg = config::Config::load();
     setup(&mut m);
     // Rust-only: RUSH_RENDER_HOSTED=<id> draws `rush open <id>`'s view,
-    // to set beside Go's NewHosted frame.
+    // to set beside Go's NewHosted frame; with RUSH_RENDER_BARE=1 too,
+    // `rush open <id> --bare`'s.
     if let Ok(id) = std::env::var("RUSH_RENDER_HOSTED")
         && !id.is_empty()
     {
         hosted::set(&mut m, &id);
+        hosted::set_bare(
+            &mut m,
+            std::env::var("RUSH_RENDER_BARE").is_ok_and(|v| v == "1"),
+        );
     }
     screens::accounts::state::load_read_only(&mut m);
     // What the ticks would have read by the first frame: the list and the
@@ -402,8 +417,6 @@ pub fn render(
     screens::projects_machine::read_machine(&mut m);
     std::thread::sleep(std::time::Duration::from_millis(500));
     m.set_fleet(d.load(rush_core::time::now(), false));
-    // The rooms, read where the list is (snapload.go:74 refreshNow).
-    m.load_rooms();
     screens::projects_machine::read_machine_again(&mut m);
     // What git says of the list's projects, as Go's Frame has it.
     screens::list_extras::landing::ask_folders(&mut m);

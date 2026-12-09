@@ -157,11 +157,25 @@ impl Loader {
             .map(|a| (a.job.id.as_str(), a))
             .collect();
         for info in hosted {
-            let (Some(by), Some(a)) = (info.meta.get("spawnedBy"), by_id.get(info.id.as_str()))
+            let meta = |k: &str| info.meta.get(k).map(String::as_str);
+            let Some(a) = by_id.get(info.id.as_str()) else {
+                continue;
+            };
+            // One started beside another is a row of its own, its ask
+            // its row's: never folded into it, as an older reading may
+            // have (Rust-only).
+            if let Some(from) = meta("startedFrom").filter(|s| !s.is_empty())
+                && let Some(p) = by_id.get(from)
+                && self.links.get(&a.key) == Some(&p.key)
+            {
+                let k = a.key.clone();
+                self.unlink(&k);
+            }
+            let Some(by) = rush_core::agent::subagent_of(meta("spawnedBy"), meta("startedFrom"))
             else {
                 continue;
             };
-            if let Some(p) = by_id.get(by.as_str()) {
+            if let Some(p) = by_id.get(by) {
                 let (k, pk) = (a.key.clone(), p.key.clone());
                 self.link(&k, &pk, "spawnedBy");
             } else if a.pid != 0 {
@@ -256,7 +270,9 @@ impl Loader {
         };
         // What each asks you, as it was read: one asking you something
         // folds too, the row it folds into asking for it (Rust-only; Go
-        // kept it a row of its own).
+        // kept it a row of its own). Decisions a run ended on aren't
+        // yours: they're its answer to the agent that started it, which
+        // has them already.
         let names: Vec<String> = agents
             .iter()
             .map(|a| {
@@ -266,10 +282,20 @@ impl Loader {
                     .unwrap_or_default()
             })
             .collect();
+        // A run a rush session started that's done asks nothing of you
+        // whatever it last said, a usage limit's "continue?" among them:
+        // the session that started it was told how it ended, and it's
+        // that session's to deal with (Rust-only).
         let asks: Vec<Option<Ask>> = agents
             .iter()
             .zip(&names)
-            .map(|(a, n)| (a.job.state == State::Blocked && !a.checking).then(|| Ask::of(a, n)))
+            .zip(&up)
+            .map(|((a, n), u)| {
+                let started = matches!(u, Some((_, false)));
+                let done = started && a.pid == 0;
+                (a.job.state == State::Blocked && !a.checking && !a.decides && !done)
+                    .then(|| Ask::of(a, n))
+            })
             .collect();
         // The rows a run they started, or one it started, waits on you
         // through: their tiles say so.

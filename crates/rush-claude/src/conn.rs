@@ -39,6 +39,8 @@ use crate::neutral::Neutral;
 /// Turns on Claude Code's own watchdog for a model stream that goes
 /// silent.
 pub const STREAM_WATCHDOG_ENV: &str = "CLAUDE_ENABLE_STREAM_WATCHDOG";
+/// Claude Code's experimental code mode, on by default where rush starts it.
+pub const CODE_MODE_ENV: &str = "CLAUDE_CODE_EXPERIMENTAL_CODE_MODE";
 const SUBAGENT_CAP_ENV: &str = "CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS";
 /// How long Claude Code's prompt cache lives for everything outside the
 /// main conversation (2.1.316): "5m" or "1h". Unset, it's 5 minutes.
@@ -61,14 +63,15 @@ pub fn subagent_model_env(model: &str) -> Option<String> {
 }
 
 /// Puts rush's context guard (command) into Claude Code's hooks: before
-/// each Read (Bash's is the gate's, which asks it); after each Read, edit
+/// each Read and each message to a subagent (SendMessage, rush's
+/// agent_send; Bash's and Agent's are the gate's, which asks it); after each Read, edit
 /// and Bash call, failed Bash calls too; before a compaction, and as a
 /// compacted or cleared session starts again. Added beside hooks already
 /// there for the same events (Rust-only).
 pub fn context_hooks(hooks: &mut Map<String, Value>, command: &str) {
     let h = |matcher: &str| json!({"matcher": matcher, "hooks": [{"type": "command", "command": command, "timeout": 10}]});
     for (event, matcher) in [
-        ("PreToolUse", "Read"),
+        ("PreToolUse", "Read|SendMessage|mcp__rush__agent_send"),
         ("PostToolUse", "Read|Bash|Edit|Write|MultiEdit|NotebookEdit"),
         ("PostToolUseFailure", "Bash"),
         ("PreCompact", "*"),
@@ -149,6 +152,12 @@ impl Driver for Claude {
             // rush's own tools only draw, so they never ask.
             ho.flags
                 .extend(["--allowedTools".into(), allowed.join(",")]);
+        }
+        // Every other model rush runs, as subagent types of its own that
+        // rush answers (others.rs).
+        let native = crate::others::Native::of(&o.others, o.delegate.clone()).map(Arc::new);
+        if native.is_some() {
+            crate::others::stand_ins(&o.others, &mut o.agents);
         }
         if !o.agents.is_empty() {
             ho.flags
@@ -240,6 +249,10 @@ impl Driver for Claude {
         if unset("CLAUDE_CODE_ENABLE_TODO_TOOLS") {
             ho.env.push("CLAUDE_CODE_ENABLE_TODO_TOOLS=1".into());
         }
+        // Claude Code's code mode, on unless you've set it yourself.
+        if unset(CODE_MODE_ENV) {
+            ho.env.push(format!("{CODE_MODE_ENV}=1"));
+        }
         if !o.api_key.is_empty() {
             // Ahead of the login signed in: paid per token.
             ho.env.push(format!("ANTHROPIC_API_KEY={}", o.api_key));
@@ -264,7 +277,12 @@ impl Driver for Claude {
         })?;
         // Every process needs rush's tools registered before its first
         // message.
-        let init_id = match s.initialize(&names) {
+        let hooks = if native.is_some() {
+            crate::others::hooks()
+        } else {
+            Value::Null
+        };
+        let init_id = match s.initialize_with(&names, hooks) {
             Ok(id) => id,
             Err(e) => {
                 // Read to its end, so stopping it can tell it has.
@@ -289,6 +307,7 @@ impl Driver for Claude {
             mcp,
             mcp_file,
             init_id,
+            native,
             carried: Mutex::new(carried),
             acct,
             root,
@@ -418,6 +437,7 @@ impl Adopter for Claude {
             mcp,
             mcp_file: p.mcp_file,
             init_id: p.init_id,
+            native: crate::others::Native::of(&o.others, o.delegate.clone()).map(Arc::new),
             carried: Mutex::new(String::new()),
             acct,
             root: p.root,
@@ -452,13 +472,18 @@ impl adapter::Upgrader for ClaudeConn {
         if !lock(&c.asks).is_empty() {
             return Err(err("it's waiting on your answer"));
         }
+        // Those of a moment are Busy: asked again shortly, it passes.
+        let busy = |why: &str| -> adapter::Error { Box::new(adapter::Busy(why.into())) };
         if !lock(&c.waits).is_empty() {
-            return Err(err("it's answering a question of rush's"));
+            return Err(busy("it's answering a question of rush's"));
+        }
+        if c.native.as_ref().is_some_and(|n| n.busy()) {
+            return Err(err("another model is at work on its subagent call"));
         }
         let unread = c.s.pause(Duration::from_secs(5))?;
         if !lock(&c.asks).is_empty() || !lock(&c.waits).is_empty() {
             c.s.resume();
-            return Err(err("it asked something as it was passed"));
+            return Err(busy("it asked something as it was passed"));
         }
         let k = c.s.kept(unread);
         let mut fds = std::collections::BTreeMap::new();
@@ -684,6 +709,9 @@ struct Inner {
     /// Their config, which may hold a token: gone when Claude Code is.
     mcp_file: String,
     init_id: String,
+    /// The other models it has as subagent types, and the calls for them
+    /// rush answers (others.rs).
+    native: Option<Arc<crate::others::Native>>,
     /// Imported history, acknowledged by initialize.
     carried: Mutex<String>,
     acct: Account,
@@ -762,6 +790,10 @@ impl Inner {
                 }
                 return true;
             }
+            HEvent::HookCallback(e) => {
+                self.hook(e);
+                return true;
+            }
             HEvent::ControlReply(e) => {
                 if let Some(w) = lock(&self.waits).remove(&e.id) {
                     let _ = w.send(e.clone());
@@ -792,6 +824,35 @@ impl Inner {
             _ => {}
         }
         false
+    }
+
+    /// Answers one of the hooks rush registered: before an Agent call at
+    /// once, after one on a thread of its own, as it waits on the model
+    /// asked for (others.rs).
+    fn hook(&self, e: &crate::headless::HookCallback) {
+        let input: Value = e
+            .input
+            .as_ref()
+            .and_then(|r| serde_json::from_str(r.get()).ok())
+            .unwrap_or(Value::Null);
+        let Some(n) = self.native.clone() else {
+            let _ = self.s.reply_hook(&e.id, json!({}));
+            return;
+        };
+        if e.callback == crate::others::POST {
+            let (s, id) = (self.s.clone(), e.id.clone());
+            std::thread::spawn(move || {
+                let out = n.post(&input);
+                let _ = s.reply_hook(&id, out);
+            });
+            return;
+        }
+        let out = if e.callback == crate::others::PRE {
+            n.pre(&input)
+        } else {
+            json!({})
+        };
+        let _ = self.s.reply_hook(&e.id, out);
     }
 
     /// Passes the plan usage Claude Code reports with each request to every

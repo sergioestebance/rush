@@ -29,6 +29,9 @@ use rush_core::adapter::Profile;
 
 use crate::model::Model;
 
+/// What asking a session's rush to restart under it and its agents asked.
+pub use rush_host::upgrade::Rehost;
+
 /// One thing asked of a session's host (Go's op).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Op {
@@ -452,6 +455,11 @@ pub struct Spawned {
     /// Its agent's name: "Codex", "Claude Code".
     pub name: String,
     pub prompt: String,
+    /// The rush session's name: its first words until a model titles it,
+    /// and what its host's agent does now (Info.name, Info.detail).
+    /// Rust-only.
+    pub title: String,
+    pub detail: String,
     pub model: String,
     pub cwd: String,
     /// The session its agent writes, and when it began (what the
@@ -468,7 +476,8 @@ pub struct Spawned {
     pub session_id: String,
     pub profile: String,
     /// Started beside the session as one of its own (start_agent, Meta
-    /// startedFrom), not its subagent: it keeps its own row in the list.
+    /// startedFrom), not its subagent: it keeps its own row in the list,
+    /// and what it asks is a card in this session too.
     pub beside: bool,
     /// What it waits on you for, while it does (Info.needs); and the
     /// permissions among that, each whole, to answer from its parent's
@@ -650,8 +659,8 @@ pub trait Hosts: Send + Sync {
         Vec::new()
     }
     /// Allows, or denies telling it why, what rush session id (a spawned
-    /// agent) asks as request, from its parent's session: as answer_agent
-    /// does (rush_host::subtool::SubAgents::answer). Rust-only. Waits.
+    /// agent) asks as request, from its parent's session. Rust-only.
+    /// Waits.
     fn answer_spawn(
         &self,
         _id: &str,
@@ -684,6 +693,13 @@ pub trait Hosts: Send + Sync {
     /// starts at once, else it starts with the next message. One not
     /// running says so (restart's run, restartClaude). Waits.
     fn restart(&self, _id: &str, _name: &str, _text: &str) -> Result<(), String> {
+        Err(NOT_YET.into())
+    }
+    /// Asks rush session id's host and those of every agent it spawned,
+    /// theirs too, to move onto the installed rush in place, each once
+    /// it's between turns, their agents running on
+    /// (rush_host::upgrade::ask_tree). Rust-only. Waits.
+    fn rehost(&self, _id: &str) -> Result<Rehost, String> {
         Err(NOT_YET.into())
     }
     /// Has rush session id carry on from conversation session_id, a copy
@@ -748,17 +764,6 @@ pub trait Hosts: Send + Sync {
     /// (ollama.DecisionModels). Waits.
     fn decision_models(&self) -> Result<Vec<String>, String> {
         Ok(Vec::new())
-    }
-    /// A room member's session config, as s starts one: the session
-    /// config written as Go's host.Config is (configAs, cfg.UseAgent).
-    /// May look for the agent's program: off the UI thread.
-    fn room_member(&self, _s: &Start) -> Result<rush_state::json::RawJson, String> {
-        Err(NOT_STARTING.into())
-    }
-    /// Keeps room r and starts its driver, a process of its own
-    /// (room.Create, room.Start). Waits.
-    fn open_room(&self, _r: rush_room::room::Room) -> Result<rush_room::room::Room, String> {
-        Err(NOT_STARTING.into())
     }
 }
 
@@ -956,6 +961,10 @@ pub struct Fake {
     pub stopped: Mutex<Vec<String>>,
     /// Restarts, as (id, text).
     pub restarted: Mutex<Vec<(String, String)>>,
+    /// Sessions whose rush was asked to restart under them, by id; and
+    /// what each such ask says it did (just the session, unset).
+    pub rehosted: Mutex<Vec<String>>,
+    pub rehost_as: Mutex<Option<Rehost>>,
     /// Rewinds, as (id, session id, resume, left); and whether a rewind
     /// finds its host from an older rush.
     pub rewound: Mutex<Vec<(String, String, bool, Branch)>>,
@@ -975,9 +984,6 @@ pub struct Fake {
     pub handed: Mutex<Vec<HandOver>>,
     /// The decision models Ollama has.
     pub deciders: Mutex<Vec<String>>,
-    /// Rooms opened, in order; each is kept as room-<n> in rush's folder
-    /// (a test's own).
-    pub rooms: Mutex<Vec<rush_room::room::Room>>,
 }
 
 impl Fake {
@@ -1230,6 +1236,17 @@ impl Hosts for Arc<Fake> {
             .push((id.to_string(), text.to_string()));
         Ok(())
     }
+    fn rehost(&self, id: &str) -> Result<Rehost, String> {
+        if let Some(e) = self.failed() {
+            return Err(e);
+        }
+        self.rehosted.lock().unwrap().push(id.to_string());
+        let r = self.rehost_as.lock().unwrap().clone();
+        Ok(r.unwrap_or(Rehost {
+            asked: vec![id.to_string()],
+            ..Rehost::default()
+        }))
+    }
     fn rewind(
         &self,
         id: &str,
@@ -1303,26 +1320,5 @@ impl Hosts for Arc<Fake> {
     }
     fn decision_models(&self) -> Result<Vec<String>, String> {
         Ok(self.deciders.lock().unwrap().clone())
-    }
-    fn room_member(&self, s: &Start) -> Result<rush_state::json::RawJson, String> {
-        if let Some(e) = self.failed() {
-            return Err(e);
-        }
-        rush_state::json::RawJson::from_value(&serde_json::json!({
-            "cwd": s.cwd, "kind": s.kind, "model": s.model,
-        }))
-        .map_err(|e| e.to_string())
-    }
-    fn open_room(&self, mut r: rush_room::room::Room) -> Result<rush_room::room::Room, String> {
-        if let Some(e) = self.failed() {
-            return Err(e);
-        }
-        let mut rooms = self.rooms.lock().unwrap();
-        let id = format!("room-{}", rooms.len() + 1);
-        // Kept as rush keeps it (in the test's own rush folder), but no
-        // driver started.
-        r = rush_room::room::Rooms::new().create(r, || id)?;
-        rooms.push(r.clone());
-        Ok(r)
     }
 }

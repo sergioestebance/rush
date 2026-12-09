@@ -1605,11 +1605,29 @@ impl<'a> Drawer<'a> {
             label = dim("◌");
         }
         let mut ask = ask.to_string();
+        let mut how = how;
         if wake {
+            // ⇉ what it was, then how it came out and how long it ran,
+            // as a task's row says it (Rust-only).
             style = text;
-            label = dim(noun);
-            if !ask.is_empty() {
-                ask = format!("\"{ask}\"");
+            label = paint(C_SUB, noun);
+            ask = woke_name(&ask);
+            let ran = self
+                .s
+                .jobs()
+                .iter()
+                .find(|j| !t.woke_call.is_empty() && j.tool_use_id == t.woke_call)
+                .filter(|j| j.start != 0 && j.end > j.start)
+                .map(|j| dur(j.end - j.start));
+            if let Some(d) = ran {
+                how = if how.width() == 0 {
+                    dim(&d)
+                } else {
+                    how.and(dim(&format!(" · {d}")))
+                };
+            }
+            if how.width() > 0 {
+                how = Txt::raw("  ").and(how);
             }
         }
         let said = rush_ask(t);
@@ -1633,7 +1651,15 @@ impl<'a> Drawer<'a> {
         // A background task's notice links back to the call that started
         // the task: enter or a click on it goes to that step (Rust-only).
         let linked = !t.woke_call.is_empty() && self.s.made_call(&t.woke_call);
-        if linked && let Some(last) = rows.last_mut() {
+        let right = if linked && wake {
+            faint("↑ its step")
+        } else {
+            Txt::new()
+        };
+        if linked
+            && !wake
+            && let Some(last) = rows.last_mut()
+        {
             last.push(faint("  ↑ its step"));
         }
         let r = if linked {
@@ -1646,9 +1672,9 @@ impl<'a> Drawer<'a> {
                 let l = self
                     .sp(GUTTER - 1)
                     .and(label.clone())
-                    .and_raw("  ")
+                    .and_raw(if wake { " " } else { "  " })
                     .and(row);
-                self.add(&r, Color::Default, l, Txt::new());
+                self.add(&r, Color::Default, l, right.clone());
             } else {
                 let l = self.sp(GUTTER - 1 + lw + 2).and(row);
                 self.add(&r, Color::Default, l, Txt::new());
@@ -1687,21 +1713,36 @@ impl<'a> Drawer<'a> {
     }
 
     /// What the agent is doing right now, at the end of a running turn
-    /// (render.go:1131).
+    /// (render.go:1131). Not Go's words: Go picked one of a dozen phrases
+    /// for each state ("warming up", "switching it off and on again"),
+    /// which said nothing of the state. Here each state has one plain
+    /// word: starting (nothing from the turn yet), thinking, writing,
+    /// reading the results (a step came back), working. A turn that has
+    /// produced nothing while a step of an earlier turn still runs is
+    /// waiting on that step, and says how long your message has waited;
+    /// a command or job running beside a turn at work is named after the
+    /// turn's facts. Rust-only.
     fn live_line(&mut self) {
         let t = self.t;
         if let Some(c) = self.s.compacting() {
             self.compacting_line(c);
             return;
         }
-        let (mut verb, mut since, mut waiting) =
-            (pick(OPENINGS, t.start).to_string(), t.start, false);
+        let quiet_turn = !t
+            .items
+            .iter()
+            .any(|i| matches!(i, Item::Text { .. } | Item::Thinking(_) | Item::Step(_)));
+        let (mut verb, mut since, mut waiting) = (
+            if quiet_turn { "starting" } else { "working" }.to_string(),
+            t.start,
+            false,
+        );
         let mut tool_active = false;
         if let Some(last) = t.items.last() {
             let n = t.items.len() - 1;
             match last {
                 Item::Thinking(_) if t.thinking != 0 => {
-                    verb = pick(MUSINGS, t.thinking).into();
+                    verb = "thinking".into();
                     since = t.thinking;
                 }
                 Item::Text { .. }
@@ -1709,7 +1750,7 @@ impl<'a> Drawer<'a> {
                         ti as usize + 1 == t.n as usize && ii as usize == n
                     }) =>
                 {
-                    verb = pick(WRITINGS, t.start).into();
+                    verb = "writing".into();
                 }
                 Item::Step(id) => {
                     let st = self.s.step(*id);
@@ -1729,7 +1770,7 @@ impl<'a> Drawer<'a> {
                         };
                         since = st.start;
                     } else if st.end != 0 {
-                        verb = pick(WAITINGS, st.end).into();
+                        verb = "reading the results".into();
                         since = st.end;
                         waiting = true;
                     }
@@ -1737,14 +1778,49 @@ impl<'a> Drawer<'a> {
                 _ => {}
             }
         }
+        // Nothing from this turn yet, and a step of an earlier turn still
+        // runs: the agent is in that, not starting on this.
+        // One in the background needn't hold the agent: the turn is said
+        // to wait on it only once it has stayed quiet a while; until then
+        // it's named after the facts, as beside a turn at work.
+        let held = if quiet_turn {
+            self.earlier_running()
+                .filter(|h| !h.3 || self.o.now - t.start >= HELD_AFTER)
+        } else {
+            None
+        };
         let pad = self.spine().and_raw("   ");
         self.air();
-        let took = (since != 0).then(|| self.since(since));
-        let mut head = live_head_txt(self.o.tick, &verb, took.as_deref());
         let mut facts = Vec::new();
-        if t.start != 0 && since != t.start {
-            facts.push(format!("turn {}", self.since(t.start)));
-        }
+        let mut head = match &held {
+            Some((what, start, _, _)) => {
+                tool_active = true;
+                let mut head = paint(
+                    C_ORANGE.bold(),
+                    &format!("{} waiting on {what}", spin(self.o.tick)),
+                );
+                if *start != 0 {
+                    head.push(faint(" · "));
+                    head.push(paint(C_ORANGE, &self.since(*start)));
+                }
+                if t.start != 0 {
+                    let whose = if t.from.is_empty() && t.cause.is_empty() {
+                        "your message"
+                    } else {
+                        "this turn"
+                    };
+                    facts.push(format!("{whose} has waited {}", self.since(t.start)));
+                }
+                head
+            }
+            None => {
+                let took = (since != 0).then(|| self.since(since));
+                if t.start != 0 && since != t.start {
+                    facts.push(format!("turn {}", self.since(t.start)));
+                }
+                live_head_txt(self.o.tick, &verb, took.as_deref())
+            }
+        };
         if t.streamed > 0 {
             facts.push(format!("↓ {} tokens", tokens((t.streamed / 4) as i64)));
         }
@@ -1755,6 +1831,12 @@ impl<'a> Drawer<'a> {
             if self.cache_cold(since) {
                 facts.push("cache expired, read uncached".into());
             }
+        }
+        // What runs beside the turn: a command sent to the background, a
+        // job, by an earlier turn or this one.
+        let held = held.map(|h| h.2).unwrap_or_default();
+        if let Some(b) = self.beside(&held) {
+            facts.push(b);
         }
         if !facts.is_empty() {
             head.push_str("  ", Style::default());
@@ -1780,6 +1862,84 @@ impl<'a> Drawer<'a> {
             let l = pad.and_raw("  ").and(paint(C_YELLOW, &words));
             self.add("", Color::Default, l, Txt::new());
         }
+    }
+
+    /// What an earlier turn started that still runs: a step still running
+    /// there (a command before any other tool, the one started last),
+    /// else a task of the session's, one that holds its turn before one
+    /// in the background, the one running longest. What it is in a few
+    /// words, when it started, its call's or its task's id, and whether
+    /// it runs in the background. Asked only of a turn with no step of its
+    /// own, so whatever runs is from before it.
+    fn earlier_running(&self) -> Option<(String, Ms, String, bool)> {
+        let (s, t) = (self.s, self.t);
+        let mut found: Option<&Step> = None;
+        for turn in s.turns.iter().filter(|x| x.n < t.n) {
+            for &id in &turn.steps {
+                let st = s.step(id);
+                if st.status != Status::Running {
+                    continue;
+                }
+                let better = found.is_none_or(|f| {
+                    (st.kind == Kind::Shell, st.start) >= (f.kind == Kind::Shell, f.start)
+                });
+                if better {
+                    found = Some(st);
+                }
+            }
+        }
+        if let Some(st) = found {
+            let what = if st.kind == Kind::Shell {
+                command_words(&st.call().input.command, 32)
+            } else {
+                let w = self.running_words(st);
+                let w = w.strip_prefix("running ").unwrap_or(&w);
+                w.strip_prefix("waiting on ").unwrap_or(w).to_string()
+            };
+            return Some((what, st.start, st.id.to_string(), false));
+        }
+        let j = s
+            .jobs()
+            .iter()
+            .filter(|j| j.running() && j.parent.is_empty())
+            .min_by_key(|j| (j.background, j.start))?;
+        let cmd = s.job_command(j);
+        let what = command_words(if cmd.is_empty() { &j.label } else { &cmd }, 32);
+        (!what.is_empty()).then(|| (what, j.start, j.id.clone(), j.background))
+    }
+
+    /// The command or job of this session that runs beside the turn, the
+    /// one running longest, and how many more do: "cargo test still
+    /// running 2m 25s". Not one whose call still runs in this turn (its
+    /// row says so) nor held, the call or task the turn waits on.
+    fn beside(&mut self, held: &str) -> Option<String> {
+        let (s, t) = (self.s, self.t);
+        let mut jobs: Vec<&crate::model::Job> = s
+            .jobs()
+            .iter()
+            .filter(|j| j.running() && j.parent.is_empty())
+            .filter(|j| held.is_empty() || j.tool_use_id != held && j.id != held)
+            .filter(|j| {
+                s.step_by_call(&j.tool_use_id)
+                    .is_none_or(|id| s.step(id).status != Status::Running || !t.steps.contains(&id))
+            })
+            .collect();
+        jobs.sort_by_key(|j| j.start);
+        let j = jobs.first()?;
+        let cmd = s.job_command(j);
+        let name = command_words(if cmd.is_empty() { &j.label } else { &cmd }, 28);
+        if name.is_empty() {
+            return None;
+        }
+        let mut out = format!("{name} still running");
+        if j.start != 0 {
+            out.push(' ');
+            out.push_str(&self.since(j.start));
+        }
+        if jobs.len() > 1 {
+            out.push_str(&format!(" and {} more", jobs.len() - 1));
+        }
+        Some(out)
     }
 
     /// A turn the conversation holds open that its host or row says is
@@ -1810,7 +1970,7 @@ impl<'a> Drawer<'a> {
             .clone()
             .and(paint(
                 C_ORANGE.bold(),
-                &format!("{} {}…", spin(self.o.tick), pick(COMPACTIONS, since)),
+                &format!("{} compacting the context…", spin(self.o.tick)),
             ))
             .and_raw("  ")
             .and(paint(C_ORANGE, &s));
@@ -2039,13 +2199,36 @@ impl<'a> Drawer<'a> {
         }
     }
 
+    /// Whether the newest step shows opened for being the newest: one
+    /// that failed or still runs, an edit (its diff), a picture, or
+    /// anything that isn't a look at the disk or the web. A read, a
+    /// search, a listing or a command that came back fine stays the one
+    /// row the steps above it are, enter opening it. Not Go's, which
+    /// opened the newest whatever it was: 47 lines of a file under each
+    /// read as it went by.
+    fn worth_opening(&self, id: StepId) -> bool {
+        let st = self.s.step(id);
+        st.status != Status::Ok
+            || self.tests_failed(id)
+            || !st.images.is_empty()
+            || !matches!(
+                st.kind,
+                Kind::Read
+                    | Kind::Search
+                    | Kind::Glob
+                    | Kind::Fetch
+                    | Kind::WebSearch
+                    | Kind::Shell
+            )
+    }
+
     fn step_open(&self, id: StepId, r: &str) -> bool {
         if let Some(v) = self.o.open.get(r) {
             return *v;
         }
         self.force_open
             || self.o.verbose
-            || Some(id) == self.latest && self.step_cards(id).is_empty()
+            || Some(id) == self.latest && self.step_cards(id).is_empty() && self.worth_opening(id)
             // A chain or script seen running shows where it is, each
             // command's time and the keys, wherever it is in the turn:
             // calls run side by side, or one sent to the background with
@@ -2133,7 +2316,9 @@ impl<'a> Drawer<'a> {
         {
             label = spawn_name(&sp, st, &self.o.kind);
         }
-        let (mut cells, right) = self.cells(id);
+        // The list under an open running chain says which command runs.
+        let listed = open && !self.o.open.contains_key(r) && self.chain_listed(id);
+        let (mut cells, right) = self.cells(id, !listed);
         // A call whose running command rush paused (render.go:2347).
         if st.status == Status::Running && self.o.paused.contains(&*st.id) {
             if !cells.is_empty() {
@@ -2208,8 +2393,9 @@ impl<'a> Drawer<'a> {
     }
 
     /// What a step's row says after its label, and on the right how long it
-    /// took (render.go:2337).
-    fn cells(&mut self, id: StepId) -> (Txt, Txt) {
+    /// took (render.go:2337). place: with which command of its chain runs
+    /// now; not when the list under the row says it.
+    fn cells(&mut self, id: StepId, place: bool) -> (Txt, Txt) {
         let st = self.s.step(id);
         if st.status == Status::Waiting {
             let mut wait = Txt::new();
@@ -2244,7 +2430,7 @@ impl<'a> Drawer<'a> {
         if (st.status == Status::Running || self.run_live(st)) && st.start != 0 {
             // Which command of its chain runs now: 2/3 cargo test.
             let p = self.s.running_label(id);
-            if !p.is_empty() {
+            if !p.is_empty() && place {
                 parts.push(paint(C_SUB, &p));
             }
             let s = self.since(st.start);
@@ -2766,7 +2952,11 @@ impl<'a> Drawer<'a> {
                 // A chain seen running shows its commands even at a peek:
                 // which runs now, how long each took, and the keys.
                 let chain = !self.s.running_label(id).is_empty();
-                if !cmd.is_empty()
+                // Running, it's a list of its steps, until enter opens the
+                // call as written.
+                let listed = chain && self.peek && self.chain_list(id, &r, indent);
+                if !listed
+                    && !cmd.is_empty()
                     && (!self.peek || chain || shell_shape(self.p, cmd).kind == "write")
                 {
                     drawn = self.shell_body(Some(id), cmd, indent);
@@ -2774,7 +2964,9 @@ impl<'a> Drawer<'a> {
                     self.script_rows(id, indent);
                     self.chain_keys(id, indent);
                 }
-                self.live_rows(id, indent);
+                if !listed {
+                    self.live_rows(id, indent);
+                }
                 let o = &info.out;
                 if !o.stdout.is_empty() || !o.stderr.is_empty() {
                     // The command, then what it printed, on one gutter.
@@ -4126,77 +4318,16 @@ pub(crate) fn waiting(s: &Session, t: &Turn) -> bool {
 
 pub(crate) const SPAWN_SHOWN: usize = 4;
 
-/// One of words for the stretch that began at since, the same for all of
-/// it. A time not known (0; a history's events carry none) is Go's zero
-/// time, year 1, whose UnixNano wraps: its pick is the one Go makes.
-fn pick(words: &[&'static str], since: Ms) -> &'static str {
-    const GO_ZERO_MS: u64 = 11_651_379_494_838_206_464 / 1_000_000;
-    let ms = if since == 0 { GO_ZERO_MS } else { since as u64 };
-    words[(ms % words.len() as u64) as usize]
-}
+/// How long a turn that has produced nothing is quiet before it's said to
+/// wait on a task in the background.
+const HELD_AFTER: Ms = 30_000;
 
-const OPENINGS: &[&str] = &[
-    "waiting for the agent",
-    "waking it up",
-    "getting its bearings",
-    "reading the room",
-    "finding its feet",
-    "rolling up its sleeves",
-    "clearing its throat",
-    "warming up",
-    "pulling up the cuck chair",
-    "stretching its legs",
-    "finding its glasses",
-    "switching it off and on again",
-];
-const WAITINGS: &[&str] = &[
-    "working out what's next",
-    "reading the results",
-    "chewing it over",
-    "weighing it up",
-    "taking stock",
-    "joining the dots",
-    "sizing it up",
-    "having a think",
-    "watching the langs",
-    "watching from the cuck chair",
-    "checking its working",
-    "squinting at the output",
-    "blaming the compiler",
-    "reading the tea leaves",
-    "nodding knowingly",
-];
-const WRITINGS: &[&str] = &[
-    "writing",
-    "scribbling",
-    "putting pen to paper",
-    "drafting",
-    "typing away",
-    "jotting it down",
-    "spinning a yarn",
-    "writing it up",
-    "licking the pencil",
-    "writing its memoirs",
-    "embellishing slightly",
-];
-const COMPACTIONS: &[&str] = &[
-    "compacting the context",
-    "boiling it all down",
-    "sitting on the suitcase",
-    "vacuum-packing",
-    "writing the cliff notes",
-    "squeezing the sponge",
-    "folding the laundry",
-    "tidying the attic",
-    "cramming it in the loft",
-    "taking the minutes",
-    "reducing the stock",
-    "packing it into a flask",
-    "rolling up the maps",
-    "wringing it out",
-    "making a précis",
-    "putting it in a nutshell",
-];
+/// A command by its first words, for a row that names it in passing:
+/// past a cd, its first line, cut to w cells.
+fn command_words(cmd: &str, w: usize) -> String {
+    let c = drop_cd(cmd.trim()).trim();
+    truncate_cells(&one_line(c.lines().next().unwrap_or("")), w)
+}
 
 fn dots_bar(frac: f64, w: usize, tick: usize) -> Txt {
     let at = (tick % (w + 3)) as isize;
@@ -4262,7 +4393,7 @@ pub(crate) fn tool_load(st: &Step) -> bool {
     &*st.tool == "ToolSearch" && st.status != Status::Failed
 }
 
-/// Whether a step is left out of every view, Trail's too.
+/// Whether a step is left out of every view.
 pub(crate) fn always_hidden(st: &Step) -> bool {
     st.kind == Kind::Todo
         || matches!(
@@ -5265,11 +5396,13 @@ pub fn woke_ref(r: &str) -> String {
 
 fn woke(t: &Turn) -> (&'static str, Txt, bool) {
     let (kind, status) = t.from.split_once(" · ").unwrap_or((&t.from, ""));
+    // Its kind as the glyph its rows have elsewhere (Rust-only: Go said
+    // "Background agent" and the like in words).
     let noun = match kind {
-        "background shell" => "Background command",
-        "background subagent" => "Background agent",
-        "background workflow" => "Background workflow",
-        "monitor" => "Monitor",
+        "background shell" => "$",
+        "background subagent" => "⇉",
+        "background workflow" => "◇",
+        "monitor" => "◉",
         _ => return ("", Txt::new(), false),
     };
     if t.cause.is_empty() {
@@ -5277,11 +5410,22 @@ fn woke(t: &Turn) -> (&'static str, Txt, bool) {
     }
     let how = match status {
         "" => Txt::new(),
-        "completed" => Txt::raw(" ").and(paint(C_GREEN, status)),
-        "failed" => Txt::raw(" ").and(paint(C_RED, status)),
-        _ => Txt::raw(" ").and(dim(status)),
+        "completed" => paint(C_GREEN, "✓ done"),
+        "failed" => paint(C_RED, "✗ failed"),
+        "stopped" | "killed" => dim("✕ stopped"),
+        _ => dim(status),
     };
     (noun, how, true)
+}
+
+/// What a task's notice names, without its quotes and the words around
+/// them: `Agent "Audio effects" finished` is Audio effects.
+fn woke_name(ask: &str) -> String {
+    let a = ask.trim();
+    match (a.find('"'), a.rfind('"')) {
+        (Some(i), Some(j)) if j > i + 1 => a[i + 1..j].to_string(),
+        _ => a.to_string(),
+    }
 }
 
 /// rush's show tool.

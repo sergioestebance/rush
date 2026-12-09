@@ -12,8 +12,8 @@
 //! last above the box, scrolling with a conversation as Go's panels do.
 //!
 //! Not here yet: the subagents and jobs on the box or in the column beside a
-//! wide conversation (side.rs has its tasks and changes), a room's
-//! verdict, images drawn as chips in queued messages and the stash's keys.
+//! wide conversation (side.rs has its tasks and changes), images drawn
+//! as chips in queued messages and the stash's keys.
 
 use std::time::{Duration, Instant};
 
@@ -46,6 +46,72 @@ pub fn dock_card(edge: rush_core::text::Color, rows: Vec<Line>, w: usize) -> Vec
             on_ground(l, w, CHROME_BG)
         })
         .collect()
+}
+
+/// A draft's pictures, at most this wide and high in cells.
+const DRAFT_PIC: (usize, usize) = (16, 4);
+
+/// The images in the box's text small in a row over the box, in the
+/// order their markers stand, each over its marker's number: what
+/// [Image #2] is, without opening it. As many as fit the width, then how
+/// many more; one not made yet (or that can't be read) is its number
+/// alone. Nothing without an image in the text. Rust-only.
+fn draft_pictures(m: &mut Model, key: &str, w: usize) -> Vec<Line> {
+    let c = conn(m, key);
+    if c.imgs.path.is_empty() {
+        return Vec::new();
+    }
+    let text: String = c.input.text.iter().collect();
+    let mut pics: Vec<(usize, String)> = Vec::new();
+    for part in text.split("[Image #").skip(1) {
+        let digits: String = part.chars().take_while(char::is_ascii_digit).collect();
+        if !part[digits.len()..].starts_with(']') {
+            continue;
+        }
+        if let Ok(n) = digits.parse::<usize>()
+            && let Some(p) = c.imgs.path.get(&n)
+            && !pics.iter().any(|(k, _)| *k == n)
+        {
+            pics.push((n, p.clone()));
+        }
+    }
+    if pics.is_empty() {
+        return Vec::new();
+    }
+    let (tw, th) = DRAFT_PIC;
+    let room = w.saturating_sub(8);
+    let shown = pics.len().min(1.max((room + 2) / (tw + 2)));
+    let thumbs: Vec<Vec<Line>> = pics[..shown]
+        .iter()
+        .map(
+            |(_, p)| match rush_ui_session_cards::pictures::picture(m, p, tw, th) {
+                Some(rows) if !rows.is_empty() => rows.to_vec(),
+                _ => vec![line([sp("▣", BLUE)])],
+            },
+        )
+        .collect();
+    let (rows, at) = rush_convo::pictures::tile(&thumbs, usize::MAX / 2, 2);
+    let mut out: Vec<Line> = rows
+        .into_iter()
+        .map(|r| {
+            let mut l = line([plain("    ")]);
+            l.spans.extend(r.spans);
+            l
+        })
+        .collect();
+    // Each one's number under its left edge.
+    let mut names = String::from("    ");
+    for (i, (n, _)) in pics[..shown].iter().enumerate() {
+        let x = 4 + at[i][0];
+        let have = rush_core::text::width(&names);
+        names.push_str(&" ".repeat(x.saturating_sub(have)));
+        names.push_str(&format!("#{n}"));
+    }
+    if pics.len() > shown {
+        names.push_str(&format!("   and {} more", pics.len() - shown));
+    }
+    out.push(line([sp(names, DIM)]));
+    out
 }
 
 /// A row drawn as picked: the selection's ground, a bar down its left,
@@ -153,7 +219,8 @@ pub fn dock(m: &mut Model, w: usize) -> Vec<Line> {
     } else {
         w - 1
     };
-    let runs = super::running::blocks(m, &key, run_w, in_panel);
+    // Whole in the column, which scrolls; a few round the pick in the dock.
+    let runs = super::running::blocks_as(m, &key, run_w, in_panel, sw > 0);
     let mut run_rows = (0, Vec::new());
     if sw > 0 {
         conn(m, &key).side_runs = runs;
@@ -180,17 +247,11 @@ pub fn dock(m: &mut Model, w: usize) -> Vec<Line> {
         // The spinner turns, and a message waited on too long goes.
         m.ask_wake(Instant::now() + Duration::from_secs(1));
     }
-    // The queue and a waiting card sit last, just above the box; a room
-    // running on the chat before them (paneDock :3513).
+    // The queue and a waiting card sit last, just above the box.
     // The views beside the conversation take their room of its width; the
     // card stays inside what's left, so they never lie over its words.
     let vw = rush_ui_plugin_ui::views::beside::views_beside(m, &key, w).2;
-    let (room_rows, card_rows) =
-        rush_ui_session_cards::dock_parts(m, w.saturating_sub(vw + 1).max(20));
-    if !room_rows.is_empty() {
-        block(&mut out, &mut blocks);
-        out.extend(room_rows);
-    }
+    let card_rows = rush_ui_session_cards::dock_card_rows(m, w.saturating_sub(vw + 1).max(20));
     let picked = m
         .session
         .as_ref()
@@ -202,7 +263,14 @@ pub fn dock(m: &mut Model, w: usize) -> Vec<Line> {
         block(&mut out, &mut blocks);
         let when = queue::when(m, &key, &queued);
         let send_now = super::spawned::send_now_key(m);
-        let (rows, at) = queue_rows(&queued, when, &picked, typed, &send_now, w - 1);
+        // With a run open on the page its own queue can show too: this
+        // one says it's the session's.
+        let title = if super::openrun::is_open(m, &key) {
+            "queue for the main session"
+        } else {
+            "queue"
+        };
+        let (rows, at) = queue_rows_of(title, &queued, when, &picked, typed, &send_now, w - 1);
         q_off = out.len();
         q_rows = at;
         out.extend(dock_card(QUEUE, rows, w));
@@ -252,6 +320,9 @@ pub fn dock(m: &mut Model, w: usize) -> Vec<Line> {
         v.panel_refs = panel_refs;
     }
 
+    // The pictures in the box's text, small, over it.
+    out.extend(draft_pictures(m, &key, w));
+
     // With room right of the conversation's text the tasks go in the
     // column there; else they sit on the box, one row until opened.
     let conversation = super::views::view_name(m, &key) == "conversation";
@@ -261,8 +332,9 @@ pub fn dock(m: &mut Model, w: usize) -> Vec<Line> {
         .session
         .as_ref()
         .filter(|_| !beside)
-        .map(|v| super::tasks::task_row(&v.sess, w, shut))
+        .map(|v| super::tasks::task_row(&v.sess, w, shut, picked == super::tasks::TASKS_REF))
         .unwrap_or_default();
+    out.extend(retry_row(m, &key, w));
     // The picker over the box while a command is typed (slashLines).
     out.extend(super::slash::slash_lines(m, &key, w));
     let c = conn(m, &key);
@@ -279,7 +351,13 @@ pub fn dock(m: &mut Model, w: usize) -> Vec<Line> {
     // (Rust-only): the card is what you answer, and a box beside it read
     // as a second way to. What it says of a text set aside stays.
     let (deciding, own, _) = cards_now(m, &key);
-    let decide_only = deciding && !own && conn(m, &key).hosted();
+    // Esc let go of the card: the box is back, for a message as ever.
+    let let_go = m
+        .kept
+        .peek::<rush_ui_session_cards::Cards>()
+        .and_then(|k| k.conns.get(&key))
+        .is_some_and(|c| c.q_let_go);
+    let decide_only = deciding && !own && !let_go && conn(m, &key).hosted();
     let c = conn(m, &key);
     c.box_off = out.len();
     c.q_off = q_off;
@@ -332,12 +410,27 @@ pub fn queue_rows(
     send_now: &str,
     w: usize,
 ) -> (Vec<Line>, Vec<Option<usize>>) {
+    queue_rows_of("queue", q, when, picked, typed, send_now, w)
+}
+
+/// queue_rows under another title: whose queue it is, where more than
+/// one can show at once (a subagent's over its box, the session's own
+/// while a run is open beside it). Rust-only: each said only "queue".
+pub fn queue_rows_of(
+    title: &str,
+    q: &Queued,
+    when: Line,
+    picked: &str,
+    typed: bool,
+    send_now: &str,
+    w: usize,
+) -> (Vec<Line>, Vec<Option<usize>>) {
     let mut rows = Vec::new();
     let mut at = Vec::new();
     let pick = queue::sel(picked, q.items.len());
     let mut title = line([
         plain(" "),
-        spb("queue", QUEUE),
+        spb(title, QUEUE),
         sp(format!(" ·{}", q.items.len()), FAINT),
     ]);
     // Held: said on the card's title, and on each row you hold.
@@ -447,6 +540,44 @@ fn stopped_cache(m: &mut Model, key: &str) -> Option<Line> {
 
 /// The message box, w wide, with who it goes to and what enter does on
 /// its edge (paneDock's box).
+/// A turn a provider's error stopped, waiting to be tried again, said
+/// over the box: when it tries, which try it is, and the keys that try
+/// now or give up (Rust-only: the header's "retrying · 1 of 8 in 12s" was
+/// all there was, and no key stopped it). Nothing while the try runs.
+fn retry_row(m: &mut Model, key: &str, w: usize) -> Vec<Line> {
+    let now = m.now;
+    if m.session.as_ref().is_some_and(|v| v.sess.live().is_some()) {
+        return Vec::new();
+    }
+    let c = conn(m, key);
+    if !c.hosted() {
+        return Vec::new();
+    }
+    let Some(r) = c.info.retry.as_ref().filter(|r| !r.gave_up) else {
+        return Vec::new();
+    };
+    let left = (r.next - now + 500).div_euclid(1000) * 1000;
+    let when = if r.offline {
+        "when the network is back".to_string()
+    } else if r.proof {
+        "once the connection holds".to_string()
+    } else if left > 0 {
+        format!("in {}", dur(left))
+    } else {
+        "now".to_string()
+    };
+    let l = line([
+        plain("  "),
+        sp("↻ ", YELLOW),
+        spb(format!("trying again {when}"), YELLOW),
+        sp(format!("  try {} of {}", r.attempt, r.max), DIM),
+        sp("   ·   a message goes now   ·   ", DIM),
+        sp(sendmode::STOP, SUB),
+        sp(" gives up", DIM),
+    ]);
+    vec![fit(l, w)]
+}
+
 fn message_box(m: &mut Model, key: &str, w: usize, picked: &str) -> InputBox {
     let send_now = super::spawned::send_now_key(m);
     // The cards' word on the box: a decisions card waiting (in your own
@@ -458,7 +589,7 @@ fn message_box(m: &mut Model, key: &str, w: usize, picked: &str) -> InputBox {
         .then(|| super::memedit::picked_path(m, key))
         .flatten();
     // A room's pane is its row's, as Go's room rows are agents.
-    let a = crate::rooms::row_agent(m, key).cloned();
+    let a = crate::sess::agent(m, key).cloned();
     let paused = a
         .as_ref()
         .is_some_and(|a| rush_ui_cmdbar::stops::hibernated(m, &a.key));
@@ -536,7 +667,7 @@ fn message_box(m: &mut Model, key: &str, w: usize, picked: &str) -> InputBox {
                 ]),
             );
         } else if busy(a) {
-            add(&mut top, line([sp("queuing", DIM)]));
+            add(&mut top, line([sp(sendmode::SendMode::Queue.state(), DIM)]));
             if typed {
                 add(
                     &mut top,
@@ -544,13 +675,8 @@ fn message_box(m: &mut Model, key: &str, w: usize, picked: &str) -> InputBox {
                 );
             }
         } else {
-            // Go says Claude Code whatever the agent (rushmode.go:3684); a
-            // room has no harness of its own, so it keeps Go's words.
-            let harness = if crate::rooms::is_room_key(&a.key) {
-                "Claude Code".to_string()
-            } else {
-                harness_name(&m.reg, &a.kind)
-            };
+            // Go says Claude Code whatever the agent (rushmode.go:3684).
+            let harness = harness_name(&m.reg, &a.kind);
             add(
                 &mut top,
                 line([sp(format!("enter replies through {harness}"), DIM)]),
@@ -598,7 +724,7 @@ fn message_box(m: &mut Model, key: &str, w: usize, picked: &str) -> InputBox {
         let mut l = line([sp(cur.state(), DIM)]);
         if next != cur {
             l.spans
-                .push(sp(format!(" · {SEND_MODE} {}", next.switch()), DIM));
+                .push(sp(format!(" · {SEND_MODE} to {}", next.switch()), DIM));
             // A click on it goes round as ctrl+t does.
             let at = if top.spans.is_empty() {
                 0
@@ -611,8 +737,14 @@ fn message_box(m: &mut Model, key: &str, w: usize, picked: &str) -> InputBox {
         send_top = top.plain();
     }
     let away = (m.ext.calls.hosted_away())(m) || m.pane_idle;
-    let typing = picked.is_empty() && !away && !card_focus && !btw_on;
-    if btw_on {
+    // The column beside the conversation, or the views panel in its
+    // place, has the keys: the box isn't the lit one.
+    let beside = super::side::focused(m, key)
+        || rush_ui_plugin_ui::views::read::state_of(m, key).is_some_and(|st| st.focus);
+    let typing = picked.is_empty() && !away && !card_focus && !btw_on && !beside;
+    if beside {
+        top = line([sp("picking beside · typing or esc returns here", DIM)]);
+    } else if btw_on {
         top = line([sp("asking on the side, above · esc returns here", DIM)]);
     } else if card_focus {
         top = line([sp("answering the card above · esc returns here", DIM)]);
@@ -776,15 +908,30 @@ fn hint(m: &mut Model, key: &str, w: usize, picked: &str) -> Line {
     if queue::sel(picked, q.items.len()).is_some() {
         return queue::hint(&q, w);
     }
-    // The column beside the conversation has the keys.
+    // The column beside the conversation has the keys: tab brought them,
+    // and takes them on to the list.
     if super::side::focused(m, key) {
         return fit_keys(
             w,
             &[
                 ("↑↓", "pick"),
                 ("enter · →", "open"),
-                ("←", "back"),
-                ("esc", "back"),
+                ("esc", "back to message"),
+                ("tab", "Agents"),
+            ],
+        );
+    }
+    // The task list's head on the box, picked.
+    if picked == super::tasks::TASKS_REF {
+        let open = conn(m, key).tasks_open;
+        return fit_keys(
+            w,
+            &[
+                ("enter", if open { "shut" } else { "open" }),
+                ("→", if open { "all tasks" } else { "open" }),
+                ("←", "shut"),
+                ("↑↓", "move"),
+                ("esc", "back to message"),
             ],
         );
     }
@@ -905,13 +1052,13 @@ fn hint(m: &mut Model, key: &str, w: usize, picked: &str) -> Line {
                 ("x", "stop it"),
                 ("shift+x", "…and say why"),
                 ("↑↓", "pick"),
-                ("shift+↑↓", "next run"),
+                ("alt+↑↓", "next subagent"),
             ]
         } else if picked.starts_with("sub:") {
             &[
                 ("→ · tab", "message it"),
                 ("↑↓", "pick"),
-                ("shift+↑↓", "next run"),
+                ("alt+↑↓", "next subagent"),
             ]
         } else if let Some((kill, pause)) = &part {
             &[
@@ -942,6 +1089,13 @@ fn hint(m: &mut Model, key: &str, w: usize, picked: &str) -> Line {
         } else if view == "changes" && (picked.starts_with("chg:") || picked.starts_with("tree:")) {
             &[
                 (full_key.as_str(), "the file in full"),
+                (rk.as_str(), "open or close"),
+                ("↑↓", "pick"),
+                ("esc", "back to message"),
+            ]
+        } else if view == "changes" && super::changes::opens(picked) {
+            // A folder of a long list, or what its shell commands wrote.
+            &[
                 (rk.as_str(), "open or close"),
                 ("↑↓", "pick"),
                 ("esc", "back to message"),
@@ -983,15 +1137,10 @@ fn hint(m: &mut Model, key: &str, w: usize, picked: &str) -> Line {
                 ("ctrl+o", "show all"),
             ]
         };
-        // → opens the row picked, or moves on into the column beside.
+        // → opens the row picked and ← shuts it, and nothing else.
         let mut pairs = pairs.to_vec();
         if view == "conversation" && !pairs.iter().any(|p| p.0.contains('→')) {
-            let says = if super::side::has_items(m, key) {
-                "open · the side"
-            } else {
-                "open"
-            };
-            pairs.insert(1.min(pairs.len()), ("→", says));
+            pairs.insert(1.min(pairs.len()), ("→ ←", "open · shut"));
         }
         return fit_keys(w, &pairs);
     }
@@ -1017,11 +1166,11 @@ fn hint(m: &mut Model, key: &str, w: usize, picked: &str) -> Line {
     let picked_mode = core(m).send_modes.get(key).copied();
     let rewinds = m.reg.supports(&kind, Feature::Rewind);
     let (words, stash_on) = rush_ui_plugin_ui::hooks::stash(m);
-    let has_stash = rush_ui_plugin_ui::hooks::has_stash(m, key);
+    let has_aside = rush_ui_plugin_ui::hooks::has_stash(m, key);
     let (aside, history) = rush_ui_plugin_ui::hooks::stash_keys(m);
-    let your_stash = format!("your {} back", words.noun);
-    let history_says = format!("{} · sent · cleared", words.tab.to_lowercase());
     let side_items = view == "conversation" && super::side::has_items(m, key);
+    let esc_stops = super::keys::can_interrupt(m, key);
+    let has_subs = view == "conversation" && !conn(m, key).runs.subs.is_empty();
     let c = conn(m, key);
     let live = c.hosted() && live_turn;
     let st = BoxState {
@@ -1029,28 +1178,36 @@ fn hint(m: &mut Model, key: &str, w: usize, picked: &str) -> Line {
         working: live || !c.hosted() && a.as_ref().is_some_and(busy),
         typed: !c.input.is_empty(),
         queued: !q.items.is_empty(),
-        picked: picked_mode,
         mode: sendmode::mode_of(picked_mode, &modes),
+        ways: modes.len() > 1,
         cleared: c.cleared_at > 0 && now - c.cleared_at < 120_000,
+        esc_stops,
+        aside: if stash_on { words.verb } else { "" },
+        aside_did: words.did,
+        has_aside,
     };
-    // The key that sends now is yours if you moved it (sendmode.go:110-116).
-    let mut pairs: Vec<(&str, &str)> = sendmode::box_keys(&st)
-        .into_iter()
-        .map(|(k, v)| (if k == SEND_NOW { send_now.as_str() } else { k }, v))
+    // The keys as you have them: the one that sends now is yours if you
+    // moved it (sendmode.go:110-116), the stash's as bound.
+    let box_keys = sendmode::box_keys(&st);
+    let mut pairs: Vec<(&str, &str)> = box_keys
+        .iter()
+        .map(|(k, v)| {
+            let k = match *k {
+                SEND_NOW => send_now.as_str(),
+                sendmode::ASIDE => aside.as_str(),
+                sendmode::HISTORY => history.as_str(),
+                k => k,
+            };
+            (k, v.as_str())
+        })
         .collect();
-    // Where what's kept or cleared goes: the stash's keys while it runs
-    // (sendmode.go:126-139).
-    if st.typed && stash_on {
-        pairs.retain(|(k, _)| *k != sendmode::UNDO_HINT);
-        pairs.push((aside.as_str(), words.verb));
-    } else if !st.cleared && has_stash {
-        pairs.push((aside.as_str(), your_stash.as_str()));
-    }
-    if stash_on {
-        pairs.push((history.as_str(), history_says.as_str()));
-    }
+    // Room left: the conversation's own ways in.
     if side_items {
-        pairs.push(("→", "the side"));
+        pairs.push(("tab", "the side"));
+    }
+    // Its runs, each opened in turn without picking it from the list.
+    if has_subs {
+        pairs.push(("alt+↑↓", "its subagents"));
     }
     if turns {
         pairs.push((
@@ -1063,15 +1220,21 @@ fn hint(m: &mut Model, key: &str, w: usize, picked: &str) -> Line {
         ));
     }
     // Alone in a hosted view: the list is ctrl+6 away, and esc only
-    // leaves the box (rushmode.go:3766).
-    let mut back: Vec<(&str, &str)> = if (m.ext.calls.hosted_alone())(m) {
-        vec![
-            ("f1", "more"),
-            ("ctrl+6", "Agents"),
-            ("esc", "leave the box"),
-        ]
+    // leaves the box (rushmode.go:3766). esc says what it does now.
+    let alone = (m.ext.calls.hosted_alone())(m);
+    let esc = sendmode::esc_word(&st, alone);
+    // Bare has no list: ctrl+6 shows all of its own agents or fewer, when
+    // that changes anything (bare.rs).
+    let bare = m.ext.calls.hosted_bare.is_some_and(|f| f(m));
+    let mut back: Vec<(&str, &str)> = if bare {
+        match super::bare::toggle_word(m) {
+            Some(w) => vec![("f1", "more"), ("ctrl+6", w), ("esc", esc)],
+            None => vec![("f1", "more"), ("esc", esc)],
+        }
+    } else if alone {
+        vec![("f1", "more"), ("ctrl+6", "Agents"), ("esc", esc)]
     } else {
-        vec![("f1", "more"), ("esc", "back")]
+        vec![("f1", "more"), ("esc", esc)]
     };
     if other_view {
         back.insert(0, (preset_key.as_str(), next_view));
@@ -1165,14 +1328,15 @@ pub fn locate(m: &mut Model, out: &mut Vec<Line>) {
 }
 
 /// What an empty Session box says of the history, while the stash runs
-/// (sendmode.go:154 historyHint): " · ctrl+r: stashed, sent, cleared".
+/// (sendmode.go:154 historyHint): " · ctrl+r history", the word the hint
+/// row and the flashes use (Go: " · ctrl+r: stashed, sent, cleared").
 fn history_hint(m: &Model) -> String {
-    let (w, on) = rush_ui_plugin_ui::hooks::stash(m);
+    let (_, on) = rush_ui_plugin_ui::hooks::stash(m);
     if !on {
         return String::new();
     }
     let (_, history) = rush_ui_plugin_ui::hooks::stash_keys(m);
-    format!(" · {history}: {}, sent, cleared", w.tab.to_lowercase())
+    format!(" · {history} {}", sendmode::HISTORY_WORD)
 }
 
 /// Whether a decisions card waits on session key, whether you chose to

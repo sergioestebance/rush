@@ -9,7 +9,7 @@
 use rush_convo::Session;
 use rush_core::text::Line;
 
-use super::paint::{dim, faint, spread};
+use super::paint::{dim, faint};
 use crate::model::Model;
 use crate::style::*;
 
@@ -87,19 +87,26 @@ pub fn lines(m: &Model, w: usize) -> Vec<(Line, String)> {
 /// The way from the task row to the Tasks view.
 pub const TASK_ALL: &str = "all tasks ›";
 
+/// The task row's head on the box, as what's picked: ↑ from the box lands
+/// on it, and enter, space, ← or → there shut and open the list
+/// (Rust-only: only a click did).
+pub const TASKS_REF: &str = "tasks";
+
 /// The task list where it is, sat on the box, w wide: how far through it
 /// is, then the tasks around the one under way (the last done, it, the
 /// next two). Shut, it's the one row with the task under way on it. A list
 /// all done says nothing (taskRow).
-pub fn task_row(s: &Session, w: usize, shut: bool) -> Vec<Line> {
+pub fn task_row(s: &Session, w: usize, shut: bool, picked: bool) -> Vec<Line> {
     let (now, done, total) = s.current();
     if total == 0 || now.is_none() && done == total {
         return Vec::new();
     }
+    // Picked by ↑ from the box (TASKS_REF): the bar and the ground every
+    // picked row has (dock::picked1), put on below.
     let mut head = line([
         plain("  "),
         sp(if shut { "▸ " } else { "▾ " }, ORANGE),
-        spb("Tasks", SUB),
+        spb("Tasks", if picked { TEXT } else { SUB }),
         plain("  "),
         dim(format!("{done} of {total} done")),
         plain("  "),
@@ -116,7 +123,14 @@ pub fn task_row(s: &Session, w: usize, shut: bool) -> Vec<Line> {
         head.spans.push(plain("  "));
         head.spans.push(sp(one_line(label), TEXT));
     }
-    let mut out = vec![spread(head, line([sp(TASK_ALL, SUB), plain("  ")]), w)];
+    // "all tasks ›" isn't on the head (Rust-only: there it sat over the
+    // box's edge words, a third thing on one line): it's the last of the
+    // open list's rows, after what more there is.
+    let mut out = vec![if picked {
+        super::dock::picked1(head, w, true)
+    } else {
+        fit(head, w)
+    }];
     if shut {
         return out;
     }
@@ -146,9 +160,12 @@ pub fn task_row(s: &Session, w: usize, shut: bool) -> Vec<Line> {
             _ => (dim("☐"), line([sp(one_line(&t.subject), SUB)])),
         };
         let more = s.tasks.len() - to;
-        if i == to - from - 1 && more > 0 {
+        if i == to - from - 1 {
             label.spans.push(plain("  "));
-            label.spans.push(faint(format!("+{more} more")));
+            if more > 0 {
+                label.spans.push(faint(format!("+{more} more · ")));
+            }
+            label.spans.push(sp(TASK_ALL, SUB));
         }
         let mut l = line([plain("    "), mark, plain(" ")]);
         join(&mut l, label);

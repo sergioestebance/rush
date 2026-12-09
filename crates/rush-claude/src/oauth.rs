@@ -29,8 +29,37 @@ const API: &str = "https://api.anthropic.com/api/oauth/";
 /// refresh_token, client_id, scope}, answered with access_token,
 /// refresh_token (the old one when absent) and expires_in in seconds. A
 /// 400 or 401 saying invalid_grant is a revoked sign-in.
-const TOKEN_URL: &str = "https://platform.claude.com/v1/oauth/token";
+pub const TOKEN_URL: &str = "https://platform.claude.com/v1/oauth/token";
 pub const CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
+
+/// Where the token endpoint and the API are asked, in place of TOKEN_URL
+/// and API: a test's fake servers. None asks Anthropic.
+static ENDPOINTS: RwLock<Option<(String, String)>> = RwLock::new(None);
+
+/// Asks token_url in place of TOKEN_URL and api (ending in a slash) in
+/// place of API, for the whole process: for tests of what drives this
+/// crate, which can't reach Anthropic. Never set outside a test.
+#[doc(hidden)]
+pub fn point_at(token_url: &str, api: &str) {
+    *ENDPOINTS.write().unwrap_or_else(|e| e.into_inner()) =
+        Some((token_url.to_string(), api.to_string()));
+}
+
+/// The token endpoint asked: TOKEN_URL unless point_at says.
+pub(crate) fn token_url() -> String {
+    match &*ENDPOINTS.read().unwrap_or_else(|e| e.into_inner()) {
+        Some((t, _)) => t.clone(),
+        None => TOKEN_URL.to_string(),
+    }
+}
+
+/// The API asked about a sign-in: API unless point_at says.
+pub(crate) fn api() -> String {
+    match &*ENDPOINTS.read().unwrap_or_else(|e| e.into_inner()) {
+        Some((_, a)) => a.clone(),
+        None => API.to_string(),
+    }
+}
 
 /// What asking about a sign-in fails with, in Go's words.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -89,7 +118,7 @@ fn owner_err(e: OauthError) -> OauthError {
 /// An agent whose requests wait at most timeout, or less when they're
 /// part of a reading of usage that has less left of its deadline
 /// (usage::within).
-fn agent(timeout: Duration) -> ureq::Agent {
+pub(crate) fn agent(timeout: Duration) -> ureq::Agent {
     ureq::Agent::config_builder()
         .timeout_global(Some(rush_core::usage::within(timeout)))
         .http_status_as_error(false)
@@ -99,7 +128,7 @@ fn agent(timeout: Duration) -> ureq::Agent {
 }
 
 /// A body read to at most 1 MiB.
-fn body(res: &mut ureq::http::Response<ureq::Body>) -> Vec<u8> {
+pub(crate) fn body(res: &mut ureq::http::Response<ureq::Body>) -> Vec<u8> {
     res.body_mut()
         .with_config()
         .limit(1 << 20)
@@ -178,7 +207,7 @@ static OWNERS: LazyLock<Mutex<HashMap<[u8; 32], String>>> =
 /// account's sign-in back when it refreshes it, leaving the new one's name
 /// beside it.
 pub fn owner(raw: &[u8]) -> Result<String, OauthError> {
-    owner_at(API, raw)
+    owner_at(&api(), raw)
 }
 
 pub(crate) fn owner_at(base: &str, raw: &[u8]) -> Result<String, OauthError> {
@@ -188,13 +217,7 @@ pub(crate) fn owner_at(base: &str, raw: &[u8]) -> Result<String, OauthError> {
     if let Some(id) = OWNERS.lock().unwrap_or_else(|e| e.into_inner()).get(&sum) {
         return Ok(id.clone());
     }
-    let mut res =
-        oauth_get(base, "profile", &token).map_err(|_| other("profile request failed"))?;
-    match res.status().as_u16() {
-        200 => {}
-        401 => return Err(OauthError::Expired),
-        s => return Err(other(format!("profile request returned {s}"))),
-    }
+    let prof = profile_at(base, &token)?;
     #[derive(Deserialize, Default)]
     #[serde(default)]
     struct A {
@@ -207,7 +230,7 @@ pub(crate) fn owner_at(base: &str, raw: &[u8]) -> Result<String, OauthError> {
         #[serde(deserialize_with = "nd")]
         account: A,
     }
-    let p: P = serde_json::from_slice(&body(&mut res)).map_err(|e| other(e.to_string()))?;
+    let p: P = serde_json::from_slice(&prof).map_err(|e| other(e.to_string()))?;
     if p.account.uuid.is_empty() {
         return Err(other("profile names no account"));
     }
@@ -216,6 +239,17 @@ pub(crate) fn owner_at(base: &str, raw: &[u8]) -> Result<String, OauthError> {
         .unwrap_or_else(|e| e.into_inner())
         .insert(sum, p.account.uuid.clone());
     Ok(p.account.uuid)
+}
+
+/// Anthropic's profile of whoever token signs in as, at base: its body,
+/// unread. A 401 is an expired token.
+pub(crate) fn profile_at(base: &str, token: &str) -> Result<Vec<u8>, OauthError> {
+    let mut res = oauth_get(base, "profile", token).map_err(|_| other("profile request failed"))?;
+    match res.status().as_u16() {
+        200 => Ok(body(&mut res)),
+        401 => Err(OauthError::Expired),
+        s => Err(other(format!("profile request returned {s}"))),
+    }
 }
 
 /// Asks Anthropic for an account's plan usage with the account's own
@@ -252,7 +286,7 @@ pub fn fetch_usage_as(raw: &[u8], id: &str) -> Result<Usage, OauthError> {
 /// fetch_usage with a sign-in already in hand: a login's that isn't the
 /// one in use.
 pub fn fetch_usage_with(raw: &[u8]) -> Result<Usage, OauthError> {
-    fetch_usage_with_at(API, raw)
+    fetch_usage_with_at(&api(), raw)
 }
 
 pub(crate) fn fetch_usage_with_at(base: &str, raw: &[u8]) -> Result<Usage, OauthError> {
@@ -353,8 +387,20 @@ fn config_dir_in(env: &[String]) -> String {
 /// Takes Claude Code's own lock on refreshing dir's sign-in: a folder,
 /// stale once a minute old. A Claude Code starting meanwhile waits for it,
 /// then finds the new sign-in rather than refreshing. Dropping what it
-/// gives lets go.
-fn refresh_lock(dir: &Path) -> Result<impl Drop, OauthError> {
+/// gives lets go. It waits up to wait, trying every 100 ms, for a Claude
+/// Code refreshing it now.
+pub(crate) fn refresh_lock(dir: &Path, wait: Duration) -> Result<impl Drop, OauthError> {
+    let step = Duration::from_millis(100);
+    for _ in 0..wait.as_millis() / step.as_millis() {
+        match take_refresh_lock(dir) {
+            Err(OauthError::InUse) => std::thread::sleep(step),
+            r => return r,
+        }
+    }
+    take_refresh_lock(dir)
+}
+
+fn take_refresh_lock(dir: &Path) -> Result<impl Drop, OauthError> {
     struct Release(std::path::PathBuf);
     impl Drop for Release {
         fn drop(&mut self) {
@@ -389,8 +435,8 @@ pub(crate) fn renew_unless(a: &Account, busy: &dyn Fn(&Account) -> bool) -> Resu
     }
     let v = the_vault();
     let _unlock = v.lock()?;
-    let _release = refresh_lock(&a.config_dir)?;
-    renew_at(TOKEN_URL, &|| read_creds(a), &|b| {
+    let _release = refresh_lock(&a.config_dir, Duration::ZERO)?;
+    renew_at(&token_url(), &|| read_creds(a), &|b| {
         write_creds(a, b).map_err(OauthError::from)
     })?;
     let _ = v.keep(a);
@@ -406,6 +452,9 @@ const FRESH_FOR: Ms = 5 * 60_000;
 /// and could not be refreshed" (a switch of login moved four at once).
 /// Whether it refreshed. Rust-only.
 pub fn renew_if_stale(a: &Account) -> Result<bool, OauthError> {
+    if rush_state::renewal::by_gateway() {
+        return Ok(false); // the gateway renews it, under its own lock
+    }
     let cred = read_creds(a).map_err(|_| OauthError::NotSignedIn)?;
     if !stale(&cred, now()) {
         return Ok(false);
@@ -429,7 +478,7 @@ pub fn renew_kept(id: &str) -> Result<(), OauthError> {
     let v = the_vault();
     let _unlock = v.lock()?;
     renew_at(
-        TOKEN_URL,
+        &token_url(),
         &|| v.get(id).map_err(|_| OauthError::NotSignedIn),
         &|b| v.put(id, b).map_err(OauthError::from),
     )
@@ -528,7 +577,7 @@ fn refreshed(url: &str, cred: &[u8], c: &OAuth) -> Result<Vec<u8>, OauthError> {
 }
 
 /// An error answer's code: a string, or an object's type.
-fn oauth_error(v: Option<&RawValue>) -> String {
+pub(crate) fn oauth_error(v: Option<&RawValue>) -> String {
     let Some(v) = v else {
         return String::new();
     };
@@ -609,9 +658,24 @@ pub fn renew_while(leads: fn() -> bool) {
     *LEADS.write().unwrap_or_else(|e| e.into_inner()) = leads;
 }
 
-/// Whether a reading may refresh an expired sign-in now (renew_while).
+/// Whether a reading may refresh an expired sign-in now (renew_while):
+/// never where a gateway hands out the logins (rush_state::renewal).
 pub fn renews() -> bool {
-    (LEADS.read().unwrap_or_else(|e| e.into_inner()))()
+    !rush_state::renewal::by_gateway() && (LEADS.read().unwrap_or_else(|e| e.into_inner()))()
+}
+
+/// Whether Anthropic has refused cred's refresh token this run: the
+/// sign-in is revoked until it holds another.
+pub fn refused(cred: &[u8]) -> bool {
+    use sha2::Digest;
+    let Some(r) = refresh_token(cred).filter(|r| !r.is_empty()) else {
+        return false;
+    };
+    let sum: [u8; 32] = sha2::Sha256::digest(r.as_bytes()).into();
+    REFUSED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&sum)
 }
 
 /// fetch's reading; when its sign-in has expired it's refreshed first, at
@@ -626,7 +690,8 @@ pub fn or_renew(
     or_renew_if(renews(), key, fetch, renew)
 }
 
-/// or_renew, refreshing only when leads.
+/// or_renew, refreshing only when leads (and never where a gateway hands
+/// out the logins).
 pub fn or_renew_if(
     leads: bool,
     key: &str,
@@ -634,7 +699,7 @@ pub fn or_renew_if(
     renew: impl FnOnce() -> Result<(), OauthError>,
 ) -> Result<Usage, OauthError> {
     let got = fetch();
-    if got != Err(OauthError::Expired) || !leads {
+    if got != Err(OauthError::Expired) || !leads || rush_state::renewal::by_gateway() {
         return got;
     }
     {
@@ -1098,6 +1163,43 @@ pub(crate) mod tests {
         let bare = cred.replace(r#","subscriptionType":"max""#, "");
         let (url, _) = server(200, r#"{"five_hour":null}"#, |_, _, _| {});
         assert_eq!(fetch_usage_with_at(&url, bare.as_bytes()).unwrap().plan, "");
+    }
+
+    // Where a gateway hands out the logins, a reading that finds a sign-in
+    // expired never renews it, however it's asked, nor does a switch
+    // readying one for sessions: the token endpoint is never asked.
+    #[test]
+    fn a_gateway_machine_never_renews_on_its_own() {
+        let (url, asked) = server(
+            200,
+            r#"{"access_token":"fake-access-gw","refresh_token":"fake-refresh-gw2","expires_in":3600}"#,
+            |_, _, _| {},
+        );
+        let cred = r#"{"claudeAiOauth":{"accessToken":"fake-gw","refreshToken":"fake-refresh-gw","expiresAt":1}}"#;
+        let store = mem(cred);
+        rush_state::renewal::set_thread_by_gateway(Some(true));
+        assert!(!renews(), "renews where a gateway hands out the logins");
+        let got = or_renew_if(
+            true,
+            "login:test-gateway",
+            || fetch_usage_with_at(&url, &store.lock().unwrap()),
+            || {
+                renew_at(&url, &|| Ok(store.lock().unwrap().clone()), &|b| {
+                    *store.lock().unwrap() = b.to_vec();
+                    Ok(())
+                })
+            },
+        );
+        assert_eq!(got, Err(OauthError::Expired));
+        let dir = tempfile::tempdir().unwrap();
+        let a = Account::at("", dir.path());
+        crate::login::creds_in_files();
+        write_creds(&a, cred.as_bytes()).unwrap();
+        assert_eq!(renew_if_stale(&a), Ok(false));
+        rush_state::renewal::set_thread_by_gateway(None);
+        assert_eq!(asked.load(Ordering::SeqCst), 0, "asked to renew");
+        assert_eq!(*store.lock().unwrap(), cred.as_bytes());
+        assert_eq!(read_creds(&a).unwrap(), cred.as_bytes());
     }
 
     // renew_test.go:110 (TestAccessTokenMissing): a sign-in that lost its

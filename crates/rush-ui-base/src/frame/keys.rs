@@ -193,6 +193,13 @@ impl Model {
         }
         match k.s.as_str() {
             "enter" if !self.input.is_empty() => return self.submit(),
+            // Something picked in the box: esc lets go of it first, as in
+            // a Session's box, and only the next clears (Not Go's, which
+            // cleared at once).
+            "esc" if self.input.selection().is_some() => {
+                self.input.anchor = None;
+                return Out::Draw;
+            }
             "esc" if !self.input.is_empty() => {
                 self.wipe_prompt();
                 return Out::Draw;
@@ -311,6 +318,7 @@ impl Model {
             self.select(key);
         }
         if let Some(c) = self.ext.commands.iter().find(|c| c.name == name).copied() {
+            crate::usage::opened("command", c.name);
             // Typed in the Agents box, it's sent; from a Session's box,
             // what's in this one stays, kept for undo if it goes.
             if self.input.string().trim() == text.trim() {
@@ -388,7 +396,11 @@ impl Model {
             Ok(o) => return o,
             Err(changed) => changed,
         };
+        // Where a press went down, while it's handled (Model::click_at).
+        self.click_at =
+            matches!(e.kind, MouseKind::Down(_)).then_some((e.x as usize, e.y as usize));
         let o = self.mouse_routed(e);
+        self.click_at = None;
         match o {
             Out::Pass | Out::Idle if lit => Out::Draw,
             o => o,

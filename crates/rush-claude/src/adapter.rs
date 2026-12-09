@@ -270,6 +270,7 @@ impl adapter::Adapter for Claude {
         history_follower: HistoryFollower,
         tail_reader: TailReader,
         subagent_history_reader: SubagentHistoryReader,
+        history_window: HistoryWindow,
         programmer: Programmer,
         project_folderer: ProjectFolderer,
         login_hinter: LoginHinter,
@@ -679,6 +680,17 @@ impl SubagentHistoryReader for Claude {
     }
     fn timed_history(&self, s: &Session, before: Ms) -> adapter::Result<Vec<adapter::Timed>> {
         history::read_timed(Path::new(&s.transcript), before, false)
+    }
+}
+
+impl adapter::HistoryWindow for Claude {
+    fn history_window(
+        &self,
+        s: &Session,
+        from: u64,
+        end: u64,
+    ) -> adapter::Result<Vec<(u64, Vec<rush_core::event::Event>)>> {
+        history::window(s, from, end)
     }
 }
 

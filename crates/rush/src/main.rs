@@ -1,7 +1,7 @@
 //! The rush binary: the TUI, `--dump` and `--render`, the host's commands
 //! (`host`, `attach`, `view`/`views`, `inbox`, `reload`, `mcp-tools`,
 //! `spawn`), `menubar`, `pr`, `watch`, `plugind`, `plugin`, `statusline`,
-//! `gate`, `memory`, `room`, `feed`, `events`, `serve`, `remote`, `session`
+//! `gate`, `memory`, `feed`, `events`, `serve`, `remote`, `session`
 //! (and `session --on`), `push-later` and a plugin's own commands.
 //! After Go's cmd/rush/main.go (usage :46, main :71-200, dump :441, render
 //! :478), `open` (session.go:795 openHosted), #reload's restart (:290-300)
@@ -17,7 +17,6 @@ mod install;
 mod memory;
 mod monitor;
 mod pushlater;
-mod room;
 mod serve;
 mod session;
 mod session_api;
@@ -74,12 +73,11 @@ const USAGE: &str = "rush — a lighter agents view for Claude Code
   rush remind      send a session a message at a time, waking it (\"rush remind help\")
   rush contact-sheet <image>…
                    many images on one captioned WebP, for an agent to look over at once
-  rush room        a group chat of fresh agents arguing a topic to a verdict
-                    (\"rush room help\")
   rush session     start, send to, stop and list rush-mode sessions without
                     the view (\"rush session help\" for the commands)
   rush open <id> --hosted
                     the view of one rush-mode session alone, full width
+                    (--bare: only its conversation, box and its own agents)
   rush serve       this machine's sessions to a browser and to rush elsewhere (docs/remote.md)
   rush events      what rush did and why, newest first (\"rush events -h\")
   rush why <id>    a session's last hour, each event under the one that caused it
@@ -107,6 +105,11 @@ fn main() {
         return;
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // A command of yours run in a terminal of its own (rush_sys::pty),
+    // started by a shell box: before anything else, it only relays.
+    if args.first().map(String::as_str) == Some("pty-run") {
+        std::process::exit(rush_sys::pty::main(&args[1..]));
+    }
     // A view lives long and keeps much: malloc's space-efficient mode
     // holds it in about half the memory (rush_sys::malloc). Not a one-shot
     // --dump or --render: its memory goes as it ends, and the mode costs
@@ -236,15 +239,6 @@ fn run(args: &[String]) -> i32 {
         Some("events") => {
             let log = rush_events::path();
             return rush_events::events_cmd(&log, &args[1..], now(), &mut stdout, &mut stderr);
-        }
-        Some("room" | "rooms") => {
-            return rush_room::room_cmd(
-                &room::ctx(),
-                &args[1..],
-                &mut stdin,
-                &mut stdout,
-                &mut stderr,
-            );
         }
         // What a session's stand-in for an agent's program runs: not
         // meant to be run by hand.
@@ -409,11 +403,13 @@ fn reload(env: &str) {
     eprintln!("rush: #reload couldn't start the installed rush: {err}");
 }
 
-/// rush open <id> [--hosted]: the view of that one session alone, as an
-/// app embedding rush opens it. Without --hosted it is the same view
-/// (cmd/rush/session.go:795-818 openHosted).
+/// rush open <id> [--hosted] [--bare]: the view of that one session
+/// alone, as an app embedding rush opens it. Without --hosted it is the
+/// same view (cmd/rush/session.go:795-818 openHosted). --bare cuts it
+/// down to the session's conversation, its box and the agents it started,
+/// under a one-line strip, for a small pane in another app (Rust-only).
 fn open_hosted(reg: &rush_core::adapter::Registry, args: &[String]) -> Result<(), String> {
-    let id = open_id(args)?;
+    let Open { id, bare } = open_id(args)?;
     let exists = !id.is_empty()
         && !id.contains(['/', '\\'])
         && id != "."
@@ -426,13 +422,22 @@ fn open_hosted(reg: &rush_core::adapter::Registry, args: &[String]) -> Result<()
         let h = hosted::RushHosts::new(reg.clone());
         rush_ui::screens::session_core::host::set_hosts(m, std::sync::Arc::new(h));
     };
-    rush_ui::run_hosted(&version(), &id, setup).map_err(|e| e.to_string())
+    rush_ui::run_hosted(&version(), &id, bare, setup).map_err(|e| e.to_string())
 }
 
-/// The session id rush open names, its one flag (--hosted, on whatever
-/// it's set to) taken as Go's flag package takes it (idAndFlags).
-fn open_id(args: &[String]) -> Result<String, String> {
+/// What rush open was asked: the session, and whether its view is bare.
+#[derive(Debug, PartialEq, Eq)]
+struct Open {
+    id: String,
+    bare: bool,
+}
+
+/// The session id rush open names and its flags, taken as Go's flag
+/// package takes them (idAndFlags): --hosted, on whatever it's set to,
+/// and --bare (Rust-only), on unless set false.
+fn open_id(args: &[String]) -> Result<Open, String> {
     let mut id = String::new();
+    let mut bare = false;
     let mut rest = args;
     if let Some(a) = args.first()
         && !a.starts_with('-')
@@ -461,21 +466,24 @@ fn open_id(args: &[String]) -> Result<String, String> {
         let (name, value) = flag
             .split_once('=')
             .map_or((flag, None), |(n, v)| (n, Some(v)));
-        if name != "hosted" {
+        if name != "hosted" && name != "bare" {
             return Err(format!("flag provided but not defined: -{name}"));
         }
         if let Some(v) = value
             && !BOOLS.contains(&v)
         {
             return Err(format!(
-                "invalid boolean value {v:?} for -hosted: parse error"
+                "invalid boolean value {v:?} for -{name}: parse error"
             ));
+        }
+        if name == "bare" {
+            bare = value.is_none_or(|v| ["1", "t", "T", "true", "TRUE", "True"].contains(&v));
         }
     }
     if id.is_empty() {
         return Err("usage: rush session open <id>".into());
     }
-    Ok(id)
+    Ok(Open { id, bare })
 }
 
 /// Go's exitIf: an error said on stderr, and 1.
@@ -1192,7 +1200,9 @@ mod tests {
     /// rush open's arguments as Go's idAndFlags takes them.
     #[test]
     fn open_takes_an_id_and_hosted() {
-        let a = |s: &[&str]| open_id(&s.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        let a = |s: &[&str]| {
+            open_id(&s.iter().map(|s| s.to_string()).collect::<Vec<_>>()).map(|o| o.id)
+        };
         for (args, want) in [
             (&["s1"][..], Ok("s1")),
             (&["s1", "--hosted"], Ok("s1")),
@@ -1214,6 +1224,45 @@ mod tests {
                 want.map(str::to_string).map_err(str::to_string),
                 "{args:?}"
             );
+        }
+    }
+
+    /// --bare, after the id or before it, with --hosted or without: on
+    /// alone or set true, off when set false or not given.
+    #[test]
+    fn open_takes_bare() {
+        let a = |s: &[&str]| open_id(&s.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        let open = |bare| {
+            Ok(Open {
+                id: "s1".into(),
+                bare,
+            })
+        };
+        for (args, want) in [
+            (&["s1"][..], open(false)),
+            (&["s1", "--hosted"], open(false)),
+            (&["s1", "--hosted", "--bare"], open(true)),
+            (&["s1", "--bare", "--hosted"], open(true)),
+            (&["--hosted", "--bare", "s1"], open(true)),
+            (&["-bare", "s1"], open(true)),
+            (&["s1", "--bare=true"], open(true)),
+            (&["s1", "--bare=1"], open(true)),
+            (&["s1", "--bare=false"], open(false)),
+            (&["s1", "--bare=0"], open(false)),
+            (
+                &["--bare"],
+                Err("usage: rush session open <id>".to_string()),
+            ),
+            (
+                &["s1", "--bare=maybe"],
+                Err("invalid boolean value \"maybe\" for -bare: parse error".to_string()),
+            ),
+            (
+                &["s1", "--barely"],
+                Err("flag provided but not defined: -barely".to_string()),
+            ),
+        ] {
+            assert_eq!(a(args), want, "{args:?}");
         }
     }
 

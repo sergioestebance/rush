@@ -24,11 +24,10 @@
 //! drawAgentRow, :1624 listLines, :1754 listRowLine, :1810 sectionLine,
 //! :2195 soloTree, :2336 the row's end tag as of 2e4662ff; folders.go:197
 //! projectLine, :309 treeLine, :319 treeTag) and subrows.go's rows.
-//! Rooms in the list: a room one row with its members under it, one
-//! opened from a chat under that chat (model.go:2251 roomize's rows,
-//! :2459 roomMembers' under them; view.go:1593 drawAgentRow's room and
-//! member rows, :1678; rail.go:63 railLast, :192 railRows; roomrows.go:50
-//! roomize, :125 roomMembers).
+//! Rust-only: Go's list also laid rooms out, a room one row with its
+//! members under it (roomrows.go); rooms were removed 2026-11-23.
+//! Rust-only too: the WORK column and the weight by a row's name (widths,
+//! weighs; rush-host's work.rs counts them).
 
 use std::collections::HashMap;
 
@@ -39,7 +38,6 @@ use rush_fleet::Predicates;
 
 use crate::landing::{land_of, tree_of};
 use crate::model::Model;
-use crate::rooms::{ROOM_KEY_PREFIX, RoomRows, Under, grouped};
 use crate::style::*;
 use crate::turnwants::{needs_you_of, turn_label, wants_mark, wants_of, wants_say, wants_you};
 
@@ -71,6 +69,13 @@ const W_RAM: usize = 7;
 const W_TOK: usize = 7;
 const W_COST: usize = 8;
 const W_AGE: usize = 5;
+/// The WORK column: "13/18 · 42f" and the two cells before it (Rust-only).
+const W_WORK: usize = 13;
+/// The weight by a row's name: three cells and a space (Rust-only).
+const WEIGHT_W: usize = 4;
+/// What a row keeps for its name before a column goes, when some are
+/// turned off (Rust-only).
+const ROOM_FOR_NAME: usize = 40;
 
 const MINUTE: Ms = 60_000;
 const HOUR: Ms = 60 * MINUTE;
@@ -100,49 +105,18 @@ pub enum ListLine {
     },
     /// An agent, by its place in Model::agents.
     Agent(usize),
-    /// A room's own row, by its id; joined when it's under the chat it
-    /// was opened from (roomrows.go:50 roomize).
-    Room {
-        id: String,
-        joined: bool,
-    },
-    /// A room's member under it, by its place in Model::agents; joined
-    /// when its room is under a chat (model.go:2459).
-    Member {
-        i: usize,
-        joined: bool,
-    },
 }
 
 impl ListLine {
-    /// Whether it's a row ↑↓ stop on that isn't a heading: an agent's, a
-    /// room's or a member's (Go's lineAgent).
+    /// Whether it's a row ↑↓ stop on that isn't a heading: an agent's
+    /// (Go's lineAgent).
     pub fn is_row(&self) -> bool {
-        matches!(
-            self,
-            ListLine::Agent(_) | ListLine::Room { .. } | ListLine::Member { .. }
-        )
-    }
-
-    /// Steps in a row sits from its section's edge in the rail look: a
-    /// room and its members under the chat it was opened from sit one in
-    /// (model.go:2462 under).
-    fn inset(&self) -> usize {
-        match self {
-            ListLine::Room { joined: true, .. } | ListLine::Member { joined: true, .. } => {
-                ROW_INSET
-            }
-            _ => 0,
-        }
+        matches!(self, ListLine::Agent(_))
     }
 }
 
-/// What the list lays out: an agent, or a room's row.
-#[derive(Clone, Debug)]
-enum Item {
-    Agent(usize),
-    Room(String),
-}
+/// What the list lays out: an agent, by its place in Model::agents.
+type Item = usize;
 
 /// A row as drawn: which agent or section it acts on, and its part.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -153,10 +127,6 @@ enum Part {
     Sub,
     /// The i'th of its running subagents (subrows.go).
     Subagent(usize),
-    /// A room's own row, and a member's under it (roomrows.go roomLine,
-    /// roomMemberLine).
-    Room,
-    Member,
 }
 
 struct Row {
@@ -173,9 +143,6 @@ struct Row {
     /// beside the name for its one agent.
     pad: usize,
     tag: Option<Line>,
-    /// Steps in from the section's edge in the rail look (a room joined
-    /// under its chat, and its members).
-    inset: usize,
 }
 
 pub fn section_key(title: &str) -> String {
@@ -241,7 +208,10 @@ pub fn is_temp(p: &str) -> bool {
         let r = root.to_string_lossy();
         p.starts_with(r.as_ref()) && (p.len() == r.len() || p.as_bytes()[r.len()] == b'/')
     };
-    if inside(&d.join("tmp")) {
+    if rush_state::scratch_roots()
+        .iter()
+        .any(|r| inside(r.as_path()))
+    {
         return true;
     }
     let root = d.join("sessions");
@@ -470,9 +440,7 @@ pub struct RowHold {
 impl Model {
     /// Groups the agents into sections, what needs you first; what's put
     /// away, or finished more than a day ago, goes to Earlier
-    /// (model.go:2221 rebuild). A room is one row in place of its members,
-    /// which go under it, and a room opened from a chat goes under that
-    /// chat (model.go:2251, :2459; roomrows.go:50 roomize).
+    /// (model.go:2221 rebuild).
     pub fn rebuild(&mut self) {
         let now = self.now;
         // nameAgents (model.go:2231), which ends with namePeers.
@@ -491,24 +459,10 @@ impl Model {
             hold.key.clear(); // a new draft, or none: nothing held yet
         }
         let mut held = RowHold::default();
-        let rooms = match self.kept.peek::<RoomRows>() {
-            Some(rr) => grouped(&rr.list, &self.agents, &rr.hidden),
-            None => grouped(&[], &self.agents, &Default::default()),
-        };
         let agents = &self.agents;
         let roots = &self.roots;
-        let of = |it: &Item| -> &Agent {
-            match it {
-                Item::Agent(i) => &agents[*i],
-                Item::Room(id) => &rooms.row[id],
-            }
-        };
-        let root = |it: &Item| -> &str {
-            match it {
-                Item::Agent(i) => &roots[*i],
-                Item::Room(_) => "",
-            }
-        };
+        let of = |it: &Item| -> &Agent { &agents[*it] };
+        let root = |it: &Item| -> &str { &roots[*it] };
         struct Group {
             name: String,
             items: Vec<Item>,
@@ -537,12 +491,7 @@ impl Model {
         let just_left_for = self.cfg.just_left_for();
         let by = self.cfg.group_by.clone();
         let filters = self.ext.list_filter.clone();
-        let laid: Vec<Item> = rooms
-            .rows
-            .iter()
-            .map(|&i| Item::Agent(i))
-            .chain(rooms.rooms.iter().map(|id| Item::Room(id.clone())))
-            .collect();
+        let laid: Vec<Item> = (0..agents.len()).collect();
         // The soonest a group's time runs out for one listed.
         let mut regroup = Ms::MAX;
         // A plugin's arrangement: its sections replace rush's, each row
@@ -663,9 +612,32 @@ impl Model {
             Some(&t) if t != 0 => now - t,
             _ => a.elapsed(now),
         };
+        // The column picked to sort by, biggest first, ahead of each
+        // section's own order. Rust-only: Go's sortLess ran only under a
+        // plugin's own sections, so "Sort rows by" and a click on a
+        // column's header moved the ▾ and no row. "name" (the default)
+        // keeps each section's own order.
+        let sort = self.cfg.sort_by().to_string();
+        let picked = |a: &Agent, b: &Agent| {
+            let (x, y) = match sort.as_str() {
+                "recent" => (-(a.age(now) as f64), -(b.age(now) as f64)),
+                "cost" => (a.spend.cost, b.spend.cost),
+                "cpu" => (f64::from(a.cpu), f64::from(b.cpu)),
+                "ram" => (a.mem as f64, b.mem as f64),
+                "tokens" => (a.spend.context as f64, b.spend.context as f64),
+                "work" => (f64::from(a.work.score()), f64::from(b.work.score())),
+                "time" => (a.elapsed(now) as f64, b.elapsed(now) as f64),
+                _ => (0.0, 0.0),
+            };
+            y.total_cmp(&x)
+        };
         for g in &mut groups {
             let within = |x: &Item, y: &Item| {
                 let (a, b) = (of(x), of(y));
+                let by = picked(a, b);
+                if by.is_ne() {
+                    return by;
+                }
                 match g.name.as_str() {
                     // What you'd look at first: a question, then the
                     // longest waiting or silent (waitedLess).
@@ -795,9 +767,7 @@ impl Model {
                         at: n,
                     };
                 }
-                if let Item::Agent(i) = it {
-                    order.push(*i);
-                }
+                order.push(*it);
                 group_of.insert(a.key.clone(), g.name.clone());
                 if fold {
                     continue;
@@ -821,32 +791,7 @@ impl Model {
                         });
                     }
                 }
-                let joined = match it {
-                    Item::Agent(i) => {
-                        lines.push(ListLine::Agent(*i));
-                        true // a room opened from a chat, joined under it
-                    }
-                    Item::Room(id) => {
-                        lines.push(ListLine::Room {
-                            id: id.clone(),
-                            joined: false,
-                        });
-                        false
-                    }
-                };
-                for u in rooms.under(&a.key) {
-                    match u {
-                        Under::Room(id) => {
-                            group_of.insert(rooms.row[&id].key.clone(), g.name.clone());
-                            lines.push(ListLine::Room { id, joined });
-                        }
-                        Under::Member(i) => {
-                            order.push(i);
-                            group_of.insert(self.agents[i].key.clone(), g.name.clone());
-                            lines.push(ListLine::Member { i, joined });
-                        }
-                    }
-                }
+                lines.push(ListLine::Agent(*it));
             }
             if !fold {
                 // Folded history stacks tight.
@@ -864,7 +809,6 @@ impl Model {
         self.memo.forget_widest_name();
         self.order = order;
         self.group_of = group_of;
-        self.kept::<RoomRows>().grouped = rooms;
         let items = self.items();
         if !items.contains(&self.sel) {
             self.sel = items
@@ -901,10 +845,7 @@ impl Model {
             .iter()
             .filter_map(|l| match l {
                 ListLine::Section { title, .. } => Some(section_key(title)),
-                ListLine::Agent(i) | ListLine::Member { i, .. } => {
-                    Some(self.agents[*i].key.clone())
-                }
-                ListLine::Room { id, .. } => Some(format!("{ROOM_KEY_PREFIX}{id}")),
+                ListLine::Agent(i) => Some(self.agents[*i].key.clone()),
                 ListLine::Blank | ListLine::Project { .. } | ListLine::Tree { .. } => None,
             })
             .collect()
@@ -933,9 +874,72 @@ impl Model {
         self.agents.iter().position(|a| a.key == self.sel)
     }
 
-    /// The list's right-hand columns at width w.
+    /// The row picked, as an agent.
+    pub fn selected_row(&self) -> Option<Agent> {
+        self.selected().map(|i| self.agents[i].clone())
+    }
+
+    /// The list's right-hand columns at width w, but WORK (see widths):
+    /// running, CPU, RAM, tokens, cost, time.
     pub fn col_widths(&self, w: usize) -> [usize; 6] {
-        let mut c = [W_ACT, W_CPU, W_RAM, W_TOK, W_COST, W_AGE + 2];
+        let [act, cpu, ram, tok, _, cost, time] = self.widths(w);
+        [act, cpu, ram, tok, cost, time]
+    }
+
+    /// Whether some row has work to show, with the WORK column turned on
+    /// (Rust-only): a list of none has no WORK column and no weights.
+    fn any_work(&self) -> bool {
+        self.cfg.shows("work") && self.agents.iter().any(|a| !a.work.is_empty())
+    }
+
+    /// Whether rows draw their weight by their name (Rust-only): some row
+    /// has work, and with the figures and the weight drawn every row still
+    /// has ROOM_FOR_NAME for its name.
+    fn weighs(&self, w: usize) -> bool {
+        // The rail's edge and branch, and the state mark, before the name.
+        const LEAD: usize = 8;
+        self.any_work()
+            && self.widths(w).iter().sum::<usize>() + LEAD + WEIGHT_W + ROOM_FOR_NAME <= w
+    }
+
+    /// The list's right-hand columns at width w, in the order drawn:
+    /// running, CPU, RAM, tokens, WORK, cost, time. WORK (Rust-only) is
+    /// there only while some row has work (any_work); it goes before
+    /// cost when the list is narrow.
+    fn widths(&self, w: usize) -> [usize; 7] {
+        let work = self.any_work();
+        let mut c = [
+            W_ACT,
+            W_CPU,
+            W_RAM,
+            W_TOK,
+            if work { W_WORK } else { 0 },
+            W_COST,
+            W_AGE + 2,
+        ];
+        const COLS: [&str; 7] = ["running", "cpu", "ram", "tokens", "work", "cost", "time"];
+        // With columns turned off, those left go only as the list has no
+        // room for them and a name (ROOM_FOR_NAME), the first to go as
+        // below: running, CPU, tokens, RAM, WORK, cost. Not Go's, whose
+        // widths below are where each goes with all six on, so CPU alone
+        // was hidden under 96 wide and RAM alone under 64.
+        if COLS
+            .iter()
+            .any(|col| *col != "work" && !self.cfg.shows(col))
+        {
+            for (i, col) in COLS.iter().enumerate() {
+                if !self.cfg.shows(col) {
+                    c[i] = 0;
+                }
+            }
+            for i in [0, 1, 3, 2, 4, 5] {
+                if c.iter().sum::<usize>() + ROOM_FOR_NAME <= w {
+                    break;
+                }
+                c[i] = 0;
+            }
+            return c;
+        }
         if w < 96 {
             c[0] = 0;
             c[1] = 0;
@@ -947,15 +951,16 @@ impl Model {
             c[2] = 0;
         }
         if w < 44 {
-            c[4] = 0;
+            c[5] = 0;
         }
-        for (i, col) in ["running", "cpu", "ram", "tokens", "cost", "time"]
-            .iter()
-            .enumerate()
-        {
-            if !self.cfg.shows(col) {
-                c[i] = 0;
-            }
+        // Go's six all on: WORK, when there is any, takes running's and
+        // CPU's place before it goes itself, the name keeping its room.
+        if c[4] > 0 && c.iter().sum::<usize>() + ROOM_FOR_NAME > w {
+            c[0] = 0;
+            c[1] = 0;
+        }
+        if c[4] > 0 && c.iter().sum::<usize>() + ROOM_FOR_NAME > w {
+            c[4] = 0;
         }
         c
     }
@@ -973,8 +978,7 @@ impl Model {
         self.lines
             .iter()
             .filter_map(|l| match l {
-                ListLine::Agent(i) | ListLine::Member { i, .. } => Some(&self.agents[*i]),
-                ListLine::Room { id, .. } => self.rooms_grouped().and_then(|g| g.row.get(id)),
+                ListLine::Agent(i) => Some(&self.agents[*i]),
                 _ => None,
             })
             .map(|a| {
@@ -1050,7 +1054,7 @@ impl Model {
     pub fn name_column(&self, w: usize) -> usize {
         let widest = self.widest_name();
         if w < 96 {
-            let rest: usize = self.col_widths(w).iter().sum();
+            let rest: usize = self.widths(w).iter().sum();
             return 12.max(widest.min((w as isize - 4 - rest as isize - 3).max(0) as usize));
         }
         20.max(widest.min(w.saturating_sub(30) * 2 / 5))
@@ -1062,7 +1066,7 @@ impl Model {
         if at > 0 && w * 100 <= self.w * at {
             return true;
         }
-        let rest: usize = self.col_widths(w).iter().sum::<usize>() + 1;
+        let rest: usize = self.widths(w).iter().sum::<usize>() + 1;
         (w as isize) - 3 - rest as isize - name_col as isize - 2 < 20
     }
 
@@ -1071,8 +1075,9 @@ impl Model {
         if let Some(l) = self.ext.column_header.iter().find_map(|f| f(self, w)) {
             return l;
         }
-        let [act, cpu, ram, tok, cost, time] = self.col_widths(w);
-        let name_col = self.name_column(w);
+        let [act, cpu, ram, tok, work, cost, time] = self.widths(w);
+        // The rows' weights take their cells before the name (Rust-only).
+        let name_col = self.name_column(w) + if self.weighs(w) { WEIGHT_W } else { 0 };
         let sort = self.cfg.sort_by();
         let label = |text: &str, mode: &str| {
             if mode == sort {
@@ -1100,7 +1105,7 @@ impl Model {
         if !self.stacked(w, name_col) {
             left.spans.push(sp("LATEST", DIM));
         }
-        let right_w = act + cpu + ram + tok + cost + time + 1;
+        let right_w = act + cpu + ram + tok + work + cost + time + 1;
         let gap = w as isize - left.width() as isize - right_w as isize;
         if gap < 1 {
             return fit(left, w);
@@ -1115,6 +1120,7 @@ impl Model {
             col("CPU", "cpu", cpu),
             col("RAM", "ram", ram),
             col("TOKENS", "tokens", tok),
+            col("WORK", "work", work),
             col("COST", "cost", cost),
             col("TIME", "time", time),
             plain(" "),
@@ -1228,7 +1234,6 @@ impl Model {
                             } else {
                                 None
                             },
-                            inset: 0,
                         });
                     };
                     push(Part::Agent, false);
@@ -1242,93 +1247,6 @@ impl Model {
                     let n = self.ext.calls.sub_rows()(self, &a.key, a.subagents.len());
                     for s in 0..n {
                         push(Part::Subagent(s), true);
-                    }
-                }
-                ListLine::Room { .. } | ListLine::Member { .. } => {
-                    // A room's row and its members' under it, as an
-                    // agent's row is laid out (view.go:1678, rail.go:192
-                    // railRows), with no reason or subagents under a room.
-                    let (key, agent, part, joined) = match l {
-                        ListLine::Room { id, joined } => (
-                            format!("{ROOM_KEY_PREFIX}{id}"),
-                            usize::MAX,
-                            Part::Room,
-                            *joined,
-                        ),
-                        ListLine::Member { i, joined } => {
-                            (self.agents[*i].key.clone(), *i, Part::Member, *joined)
-                        }
-                        _ => continue,
-                    };
-                    let a = self.row_agent(&key, agent);
-                    let sel = key == self.sel;
-                    let inset = l.inset();
-                    let last = rail_last(&lines, li);
-                    let mut wash = None;
-                    let mut pad = 0;
-                    if rail {
-                        if inset == 0 {
-                            band = !band;
-                        }
-                        wash = a.and_then(|a| self.row_wash(a, sel));
-                        if wash.is_none() && band && !sel {
-                            wash = Some(BAND_BG);
-                        }
-                    } else {
-                        let mut ins = match (split_here, in_tree) {
-                            (false, _) => 0,
-                            (true, false) => ROW_INSET,
-                            (true, true) => 2 * ROW_INSET,
-                        };
-                        if joined {
-                            ins += ROW_INSET;
-                        }
-                        if tag.take().is_some() {
-                            ins = ins.saturating_sub(ROW_INSET);
-                        }
-                        pad = ins.saturating_sub(1); // a column in from the ▍
-                    }
-                    let says = part == Part::Member
-                        && two
-                        && a.is_some_and(|a| {
-                            self.says_why(a) || self.ext.calls.filter_match()(self, a)
-                        });
-                    let subs = if part == Part::Member && rail {
-                        self.ext.calls.sub_rows()(self, &key, self.agents[agent].subagents.len())
-                    } else {
-                        0
-                    };
-                    let mut push = |part: Part, cont: bool| {
-                        if sel && (wash.is_none() || !key.is_empty()) {
-                            sel_top.get_or_insert(rows.len());
-                            sel_bottom = rows.len();
-                        }
-                        rows.push(Row {
-                            line: Line::new(),
-                            key: key.clone(),
-                            part,
-                            agent,
-                            edge,
-                            last,
-                            wash,
-                            sel,
-                            cont,
-                            pad,
-                            tag: None,
-                            inset,
-                        });
-                    };
-                    push(part, false);
-                    if rail {
-                        if w > 7 + inset {
-                            push(Part::Where, true);
-                        }
-                        if says {
-                            push(Part::Sub, true);
-                        }
-                        for s in 0..subs {
-                            push(Part::Subagent(s), true);
-                        }
                     }
                 }
             }
@@ -1395,7 +1313,7 @@ impl Model {
         let mut l = match r.part {
             Part::Drawn => r.line.clone(),
             _ => {
-                let Some(a) = self.row_agent(&r.key, r.agent) else {
+                let Some(a) = self.agents.get(r.agent) else {
                     return fit(Line::new(), w);
                 };
                 let edge = if r.sel {
@@ -1403,21 +1321,11 @@ impl Model {
                 } else {
                     sp("┃", r.edge)
                 };
-                let pad_w = 4 + r.inset;
+                let pad_w = 4;
                 let mut l = Line::new();
                 l.spans.push(edge);
                 l.spans.push(plain(" "));
                 match r.part {
-                    Part::Room | Part::Member => {
-                        if r.inset > 0 {
-                            // Under the row that opened it.
-                            l.spans.push(sp("│ ", FAINT));
-                            l.spans.push(plain(blanks(r.inset)));
-                        } else {
-                            l.spans.push(sp(if r.last { "└─" } else { "├─" }, FAINT));
-                        }
-                        join(&mut l, self.room_row(r, a, w.saturating_sub(pad_w)));
-                    }
                     Part::Agent => {
                         l.spans.push(sp(if r.last { "└─" } else { "├─" }, FAINT));
                         let row = self.agent_line(
@@ -1436,9 +1344,14 @@ impl Model {
                         l.spans.push(plain("    "));
                         let rw = w.saturating_sub(pad_w + 3);
                         match r.part {
-                            Part::Where => {
-                                join(&mut l, self.agent_where_in(a, self.row_root(r), rw))
-                            }
+                            Part::Where => join(
+                                &mut l,
+                                self.agent_where_in(
+                                    a,
+                                    self.roots.get(r.agent).map_or("", String::as_str),
+                                    rw,
+                                ),
+                            ),
                             Part::Subagent(s) => {
                                 join(&mut l, self.ext.calls.sub_row_of()(self, a, s, w - 7, w))
                             }
@@ -1499,13 +1412,6 @@ impl Model {
             Part::Sub | Part::Where => {
                 let mut l = line([lead]);
                 join(&mut l, self.agent_sub(r.agent, rw));
-                l
-            }
-            Part::Room | Part::Member => {
-                let mut l = line([lead]);
-                if let Some(a) = self.row_agent(&r.key, r.agent) {
-                    join(&mut l, self.room_row(r, a, rw));
-                }
                 l
             }
         };
@@ -1736,7 +1642,7 @@ impl Model {
         tag: Option<&Line>,
     ) -> Line {
         let a = &self.agents[i];
-        let [w_act, w_cpu, w_ram, w_tok, w_cost, w_time] = self.col_widths(list_w);
+        let [w_act, w_cpu, w_ram, w_tok, w_work, w_cost, w_time] = self.widths(list_w);
         let now = self.now;
         let live = a.job.live();
         // The list kept from last time, not read again yet (listcache.rs):
@@ -1833,6 +1739,16 @@ impl Model {
                 sp(v, FAINT)
             }
         };
+        // What it has done: tasks done of all, files changed (Rust-only).
+        let work_cell = |active: bool| {
+            if w_work == 0 || a.work.is_empty() {
+                return plain(blanks(w_work));
+            }
+            sp(
+                right(&a.work.cell(), w_work),
+                if active { DIM } else { FAINT },
+            )
+        };
         let mut rt = act.clone();
         if live || busy {
             let v = right(&money_short(a.spend.cost), w_cost);
@@ -1840,6 +1756,7 @@ impl Model {
                 cpu_cell(),
                 ram_cell(true),
                 tok_cell(true),
+                work_cell(true),
                 if a.spend.cost >= 100.0 {
                     sp(v, YELLOW)
                 } else {
@@ -1851,6 +1768,7 @@ impl Model {
                 sp(right(&format!("{:.0}%", a.cpu), w_cpu), FAINT),
                 ram_cell(false),
                 tok_cell(false),
+                work_cell(false),
                 sp(right(&money_short(a.spend.cost), w_cost), FAINT),
             ]);
         } else {
@@ -1861,6 +1779,7 @@ impl Model {
             rt.spans.extend([
                 plain(blanks(w_cpu + w_ram)),
                 tok_cell(false),
+                work_cell(false),
                 sp(right(&cost, w_cost), FAINT),
             ]);
         }
@@ -1941,6 +1860,13 @@ impl Model {
             || self.ext.calls.filter_match()(self, a))
             && !stacked;
         let mut name_col = name_col as isize;
+        // Its weight before its name, where every row has room for it
+        // (weighs, Rust-only): the name column grows by it, as the
+        // header's does.
+        let weigh = self.weighs(list_w);
+        if weigh {
+            name_col += WEIGHT_W as isize;
+        }
         let (full, extra) = if sel || a.key == self.hover {
             let f = self.badges(a, true);
             let extra = f.width() as isize - short.width() as isize;
@@ -1956,6 +1882,9 @@ impl Model {
             name_room = name_room.min(name_col);
         }
         name_room -= badges.width() as isize + 1;
+        if weigh {
+            name_room -= WEIGHT_W as isize;
+        }
         let name_w = width(&name) as isize;
         if let Some(full) = full
             && (grew || name_w > name_room || name_w <= name_room - extra)
@@ -1972,6 +1901,19 @@ impl Model {
             rush_draw::truncate(&name, name_room.max(0) as usize, "…").into_owned(),
             name_style,
         )]);
+        if weigh {
+            // Three cells, as many filled as it has work to it (Work::
+            // weight), never louder than its mark.
+            let n = a.work.weight().min(3);
+            let ink = if marker.style.fg == FAINT { FAINT } else { DIM };
+            let mut weighed = line([
+                sp("▮".repeat(n), ink),
+                sp("▯".repeat(3 - n), FAINT),
+                plain(" "),
+            ]);
+            join(&mut weighed, left);
+            left = weighed;
+        }
         left.spans.push(plain(" "));
         join(&mut left, badges);
         if let Some(t) = tag {
@@ -2017,41 +1959,6 @@ impl Model {
     }
 
     /// How long a has been at its current run.
-    /// The agent a row draws: a room's row as the list placed it, else
-    /// the agent at i.
-    fn row_agent(&self, key: &str, i: usize) -> Option<&Agent> {
-        match key.strip_prefix(ROOM_KEY_PREFIX) {
-            Some(id) => self.rooms_grouped()?.row.get(id),
-            None => self.agents.get(i),
-        }
-    }
-
-    /// The main checkout of a row's repository; "" for a room's.
-    fn row_root(&self, r: &Row) -> &str {
-        if r.key.starts_with(ROOM_KEY_PREFIX) {
-            ""
-        } else {
-            self.roots.get(r.agent).map_or("", String::as_str)
-        }
-    }
-
-    /// A room's row, or a member's under it (roomrows.go:190 roomLine,
-    /// :210 roomMemberLine).
-    fn room_row(&self, r: &Row, a: &Agent, w: usize) -> Line {
-        let (room_line, room_member_line) = (
-            self.ext.calls.room_line(),
-            self.ext.calls.room_member_line(),
-        );
-        let tick = self.tick;
-        if r.part == Part::Room {
-            return self
-                .room_of(&r.key)
-                .map(|s| room_line(s, w, r.sel, tick))
-                .unwrap_or_default();
-        }
-        room_member_line(self.room_of(&r.key), a, w, r.sel, tick)
-    }
-
     fn run_for(&self, a: &Agent) -> Ms {
         match self.run_since.get(&a.key) {
             Some(&t) if t != 0 => self.now - t,
@@ -2068,8 +1975,7 @@ impl Model {
         self.agent_where_in(a, &self.roots[i], w)
     }
 
-    /// agent_where with the main checkout of a's repository (root), ""
-    /// for a room's row.
+    /// agent_where with the main checkout of a's repository (root).
     fn agent_where_in(&self, a: &Agent, root: &str, w: usize) -> Line {
         if let Some(mut by) = started_by(a) {
             // A job rush or a plugin runs, in your home folder: who runs
@@ -2213,14 +2119,9 @@ const ROW_INSET: usize = 2;
 /// ends, so its branch closes (└─) rather than runs on (├─) (rail.go:63
 /// railLast).
 fn rail_last(lines: &[ListLine], i: usize) -> bool {
-    let at = lines[i].inset();
     for l in &lines[i + 1..] {
         match l {
-            l if l.is_row() => {
-                if l.inset() <= at {
-                    return false;
-                }
-            }
+            l if l.is_row() => return false,
             ListLine::Section { .. } | ListLine::Blank | ListLine::Project { .. } => return true,
             _ => {}
         }
@@ -2373,7 +2274,6 @@ impl Row {
             cont: false,
             pad: 0,
             tag: None,
-            inset: 0,
         }
     }
 }

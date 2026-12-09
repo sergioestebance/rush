@@ -106,11 +106,23 @@ impl Account {
     /// process's environment, less another account's folder and the
     /// markers of a Claude Code session rush may have been started from.
     pub fn env(&self) -> Vec<String> {
-        let mut env: Vec<String> = std::env::vars_os()
+        self.env_from(std::env::vars_os())
+    }
+
+    /// env, from the variables given in place of this process's.
+    fn env_from(
+        &self,
+        vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+    ) -> Vec<String> {
+        let mut env: Vec<String> = vars
+            .into_iter()
             .filter_map(|(k, v)| {
                 let k = k.to_string_lossy();
                 if k == "CLAUDE_CONFIG_DIR" || INHERITED.contains(&k.as_ref()) {
                     return None; // another account's, or the session rush was started from
+                }
+                if TOKENS.contains(&k.as_ref()) && self.on_gateway_login() {
+                    return None; // the login's own sign-in, not a token from serve's environment
                 }
                 Some(format!("{k}={}", v.to_string_lossy()))
             })
@@ -119,6 +131,27 @@ impl Account {
             env.push(format!("CLAUDE_CONFIG_DIR={}", self.config_dir.display()));
         }
         env
+    }
+
+    /// Whether a gateway hands out this machine's logins
+    /// (rush_state::renewal) and this folder runs on a stored login: a
+    /// token in the environment would sign its sessions in as someone else.
+    fn on_gateway_login(&self) -> bool {
+        self.runs_on_stored(|id| crate::login::the_vault().get(id).is_ok())
+    }
+
+    /// on_gateway_login with the vault's answer given: a login's home with
+    /// its sign-in, or a folder signed in as a login the vault keeps, as
+    /// ~/.claude is when that login runs there rather than in a home.
+    fn runs_on_stored(&self, kept: impl Fn(&str) -> bool) -> bool {
+        if !rush_state::renewal::by_gateway() {
+            return false;
+        }
+        if self.config_dir.parent() == Some(crate::home::homes_dir().as_path()) {
+            return crate::home::has_home(self);
+        }
+        let id = crate::login::signed_in_as(self);
+        !id.is_empty() && kept(&id)
     }
 
     /// Where Claude Code keeps this account's sign-in in the keychain: the
@@ -145,7 +178,8 @@ impl Account {
 /// The markers a Claude Code session sets for what it runs. rush started
 /// from inside one would pass them on, and the sessions rush starts would
 /// think they're that session's children: Claude Code then saves no
-/// transcript for them, among other things.
+/// transcript for them, among other things. TRACEPARENT and TRACESTATE
+/// would make every session's telemetry join the trace rush was started in.
 const INHERITED: &[&str] = &[
     "CLAUDECODE",
     "CLAUDE_CODE_CHILD_SESSION",
@@ -158,7 +192,13 @@ const INHERITED: &[&str] = &[
     "CLAUDE_PID",
     "CLAUDE_JOB_DIR",
     "CLAUDE_CODE_VERSION",
+    "TRACEPARENT",
+    "TRACESTATE",
 ];
+
+/// The variables that sign Claude Code in in place of its own sign-in:
+/// dropped for a session on a login a gateway hands out (on_gateway_login).
+const TOKENS: &[&str] = &["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_AUTH_TOKEN"];
 
 /// p as a string, for the records rush_core keeps paths in.
 pub(crate) fn path_str(p: &Path) -> String {
@@ -203,5 +243,85 @@ mod tests {
                 .iter()
                 .any(|e| e.starts_with("CLAUDE_CONFIG_DIR="))
         );
+    }
+
+    // claude/account_env_test.go (TestEnvDropsTheTraceContextItWasStartedIn).
+    #[test]
+    fn env_drops_the_trace_context_it_was_started_in() {
+        let vars = [
+            (
+                "TRACEPARENT",
+                "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01",
+            ),
+            ("TRACESTATE", "lw=1"),
+            ("RUSH_TEST_KEPT", "yes"),
+        ]
+        .map(|(k, v)| (k.into(), v.into()));
+        let env = Account::at("x", "/c").env_from(vars);
+        assert_eq!(env, ["RUSH_TEST_KEPT=yes", "CLAUDE_CONFIG_DIR=/c"]);
+    }
+
+    // On a machine whose logins a gateway hands out, a session on a stored
+    // login's home runs on that login's sign-in, never on a token serve
+    // was started with; with no stored login, the token stays.
+    #[test]
+    fn a_gateway_login_drops_the_token_in_the_environment() {
+        let t = tempfile::tempdir().unwrap();
+        rush_state::set_thread_dir(Some(t.path().to_path_buf()));
+        let vars = || {
+            [
+                ("CLAUDE_CODE_OAUTH_TOKEN", "fake-env-token"),
+                ("ANTHROPIC_AUTH_TOKEN", "fake-auth-token"),
+                ("RUSH_TEST_KEPT", "yes"),
+            ]
+            .map(|(k, v)| (k.into(), v.into()))
+        };
+        let home = crate::home::home_of("u-gw");
+        std::fs::create_dir_all(&home.config_dir).unwrap();
+        crate::login::write_creds(&home, br#"{"claudeAiOauth":{"refreshToken":"fake-r"}}"#)
+            .unwrap();
+        let has = |env: &[String], k: &str| env.iter().any(|e| e.starts_with(&format!("{k}=")));
+        for (gateway, acct, dropped) in [
+            (true, home.clone(), true),
+            (false, home.clone(), false),
+            (true, Account::at("", t.path().join("elsewhere")), false),
+            (true, crate::home::home_of("no-sign-in"), false),
+        ] {
+            rush_state::renewal::set_thread_by_gateway(Some(gateway));
+            let env = acct.env_from(vars());
+            for k in TOKENS {
+                assert_eq!(!has(&env, k), dropped, "{gateway} {acct:?}: {k}");
+            }
+            assert!(has(&env, "RUSH_TEST_KEPT"));
+        }
+        rush_state::renewal::set_thread_by_gateway(None);
+        let _ = crate::login::delete_creds(&home);
+        rush_state::set_thread_dir(None);
+    }
+
+    // ~/.claude signed in as a stored login runs that login there, not in
+    // a home: its sessions drop serve's token too, and a folder signed in
+    // as someone the vault doesn't keep keeps it.
+    #[test]
+    fn a_folder_signed_in_as_a_stored_login_runs_on_it() {
+        let t = tempfile::tempdir().unwrap();
+        rush_state::set_thread_dir(Some(t.path().join("rush")));
+        let root = Account::at("", t.path().join("dot-claude"));
+        std::fs::create_dir_all(&root.config_dir).unwrap();
+        let prof =
+            rush_state::json::RawJson::from_value(&serde_json::json!({"accountUuid": "u-kept"}))
+                .unwrap();
+        crate::login::write_profile(&root.state_path(), &prof).unwrap();
+        let kept = |id: &str| id == "u-kept";
+        for (gateway, want) in [(true, true), (false, false)] {
+            rush_state::renewal::set_thread_by_gateway(Some(gateway));
+            assert_eq!(root.runs_on_stored(kept), want, "gateway {gateway}");
+        }
+        rush_state::renewal::set_thread_by_gateway(Some(true));
+        assert!(!root.runs_on_stored(|id| id == "someone-else"));
+        let unsigned = Account::at("", t.path().join("unsigned"));
+        assert!(!unsigned.runs_on_stored(|_| true));
+        rush_state::renewal::set_thread_by_gateway(None);
+        rush_state::set_thread_dir(None);
     }
 }

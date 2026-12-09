@@ -11,9 +11,10 @@
 //!   again.
 //! - NEVER_TOUCH's biggest are measured (never_touch_big) and listed for
 //!   you to decide on, never ticked.
-//! - end_commands: pnpm store prune once, and docker's dangling images and
-//!   build cache when docker is there (with colima, the space comes back
-//!   only once its VM trims its disk).
+//! - end_commands: pnpm store prune once, and docker's dangling and
+//!   week-old unused images, build cache and unnamed unused volumes when
+//!   docker is there, then colima's trim, which gives the VM's freed space
+//!   back to macOS. The volume prune is never run while you're away.
 //! - survey: the rules' caches, each worktree's build caches and the facts
 //!   that decide them (the newest change outside node_modules, whether a
 //!   process works there), measured off the UI.
@@ -152,6 +153,32 @@ pub fn process_cwds() -> Vec<String> {
     out
 }
 
+/// process_cwds, but for pids and everything under them: a session
+/// between turns sits in its worktree with its MCP servers and language
+/// servers, and none of that is work that writes a build cache.
+pub fn process_cwds_but(pids: &[i32]) -> Vec<String> {
+    if pids.is_empty() {
+        return process_cwds();
+    }
+    let t = rush_sys::proc::snapshot();
+    let skip: std::collections::HashSet<i32> = pids
+        .iter()
+        .filter(|&&p| p != 0)
+        .flat_map(|&p| t.tree(p).into_iter().map(|n| n.pid))
+        .collect();
+    let mut out: Vec<String> = t
+        .procs
+        .keys()
+        .filter(|pid| !skip.contains(pid))
+        .filter_map(|&pid| rush_sys::proc::cwd(pid))
+        .map(|p| p.to_string_lossy().into_owned())
+        .filter(|p| p != "/")
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
 /// Whether any of cwds is dir or in it.
 pub fn works_in(cwds: &[String], dir: &str) -> bool {
     let d = crate::worktree::clean(dir);
@@ -202,7 +229,34 @@ pub fn span(ms: Ms) -> String {
 
 pub const PNPM_PRUNE: &[&str] = &["pnpm", "store", "prune"];
 pub const DOCKER_IMAGE_PRUNE: &[&str] = &["docker", "image", "prune", "-f"];
+/// Images no container uses, made over a week ago: pulled or built again.
+pub const DOCKER_OLD_IMAGE_PRUNE: &[&str] = &[
+    "docker",
+    "image",
+    "prune",
+    "-a",
+    "-f",
+    "--filter",
+    "until=168h",
+];
 pub const DOCKER_BUILDER_PRUNE: &[&str] = &["docker", "builder", "prune", "-f"];
+/// Docker's build cache unused for a week: what the quiet clean prunes,
+/// so a build this week stays fast.
+pub const DOCKER_OLD_BUILD_PRUNE: &[&str] =
+    &["docker", "builder", "prune", "-f", "--filter", "until=168h"];
+/// Volumes no container uses that have no name (docker's default since
+/// 23: named volumes stay). On one machine 45G of 75G, left by test runs.
+pub const DOCKER_VOLUME_PRUNE: &[&str] = &["docker", "volume", "prune", "-f"];
+/// Gives what was freed in colima's VM back to macOS: its disk file
+/// shrinks only once the VM trims it.
+pub const COLIMA_TRIM: &[&str] = &["colima", "ssh", "--", "sudo", "fstrim", "-a"];
+
+/// Whether a command loses something only you can say isn't wanted (a
+/// volume's data): Clean up ticks it where you see it, the dire clean,
+/// which runs while you're away, never runs it.
+pub fn asks_you(args: &[&str]) -> bool {
+    args == DOCKER_VOLUME_PRUNE
+}
 
 /// Where a tool is: on PATH, or where package managers put them (rush
 /// started from the menu bar has a short PATH).
@@ -221,7 +275,13 @@ pub fn find_tool(name: &str) -> Option<PathBuf> {
         dirs.push(d.into());
     }
     if !h.is_empty() {
-        for d in ["Library/pnpm", ".local/bin", "go/bin", ".docker/bin"] {
+        for d in [
+            "Library/pnpm",
+            ".local/bin",
+            ".cargo/bin",
+            "go/bin",
+            ".docker/bin",
+        ] {
             dirs.push(Path::new(&h).join(d));
         }
     }
@@ -259,12 +319,29 @@ pub fn end_commands(has: &dyn Fn(&str) -> bool, home: &str) -> Vec<FoundCache> {
     }
     if has("docker") {
         let trim = if colima(home) {
-            "colima: the space comes back to macOS only once its VM trims its disk"
+            "colima: the space comes back to macOS once its VM trims its disk, the last line"
         } else {
-            "never volumes or containers"
+            "never containers, nor named volumes"
         };
         out.push(cmd(DOCKER_IMAGE_PRUNE, "docker's dangling images", trim));
+        out.push(cmd(
+            DOCKER_OLD_IMAGE_PRUNE,
+            "docker images no container uses, made over a week ago; pulled or built again",
+            trim,
+        ));
         out.push(cmd(DOCKER_BUILDER_PRUNE, "docker's build cache", trim));
+        out.push(cmd(
+            DOCKER_VOLUME_PRUNE,
+            "docker volumes with no name that no container uses, left by test runs; a removed container's data goes with them",
+            "named volumes stay; never while you're away",
+        ));
+        if colima(home) && has("colima") {
+            out.push(cmd(
+                COLIMA_TRIM,
+                "gives what docker freed in colima's VM back to macOS",
+                "only while colima runs",
+            ));
+        }
     }
     out
 }
@@ -374,6 +451,10 @@ pub fn never_touch_big(home: &str, min: i64, n: usize) -> Vec<FoundCache> {
 pub struct CacheFound {
     pub found: FoundCache,
     pub wt: String,
+    /// The key of the session between turns it's a build cache of, when
+    /// it's one's: it's kept if that session is in a turn when it would
+    /// go (Rust-only).
+    pub session: String,
 }
 
 impl CacheFound {
@@ -439,6 +520,64 @@ pub fn wt_cache(path: String, wt: &str, size: i64, newest: Ms, f: WtFacts, now: 
             ..FoundCache::default()
         },
         wt: wt.to_string(),
+        session: String::new(),
+    }
+}
+
+/// A session open between turns, or stopped and not done (Rust-only): its
+/// build caches go whenever no other process works where they are, as a
+/// build puts them back. Its own processes (pid and what's under it)
+/// aren't work.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Between {
+    pub key: String,
+    pub name: String,
+    /// 0 when it's stopped.
+    pub pid: i32,
+    /// Its worktree, "" when it has none of its own.
+    pub wt: String,
+    /// Its $TMPDIRs.
+    pub temps: Vec<String>,
+}
+
+/// A build cache of a session between turns (b), in root (its worktree,
+/// or one of its $TMPDIRs), decided: yes unless another process works in
+/// root.
+pub fn between_cache(
+    path: String,
+    root: &str,
+    size: i64,
+    newest: Ms,
+    b: &Between,
+    works_here: bool,
+) -> CacheFound {
+    let temp = b.temps.iter().any(|t| t == root);
+    let (ok, note) = if works_here {
+        (false, "a process works in it".to_string())
+    } else if b.pid == 0 {
+        (true, format!("{} is stopped: a build puts it back", b.name))
+    } else {
+        (
+            true,
+            format!("{} is between turns: a build puts it back", b.name),
+        )
+    };
+    CacheFound {
+        found: FoundCache {
+            path,
+            why: if temp {
+                "build cache in a session's $TMPDIR".into()
+            } else {
+                "build cache in a session's worktree".into()
+            },
+            size,
+            newest,
+            ok,
+            note,
+            ..FoundCache::default()
+        },
+        wt: root.to_string(),
+        session: b.key.clone(),
     }
 }
 
@@ -452,10 +591,21 @@ pub struct Survey {
 }
 
 /// Measures what Clean up offers: the rules' caches, the build caches of
-/// the worktrees in free (nobody's, not going whole), and the facts of
-/// every worktree in wts. Off the UI: it walks each.
-pub fn survey(rules: &[CacheRule], wts: &[String], free: &[String], now: Ms) -> Survey {
+/// the worktrees in free (nobody's, not going whole), those of the
+/// sessions between turns (their worktrees and $TMPDIRs), and the facts
+/// of every worktree in wts. Off the UI: it walks each.
+pub fn survey(
+    rules: &[CacheRule],
+    wts: &[String],
+    free: &[String],
+    between: &[Between],
+    now: Ms,
+) -> Survey {
+    // Every process counts for the worktrees' facts (triage, and whether
+    // one goes whole); a session's own don't, for its build caches.
     let cwds = process_cwds();
+    let pids: Vec<i32> = between.iter().map(|b| b.pid).collect();
+    let others = process_cwds_but(&pids);
     let mut all: Vec<String> = wts.to_vec();
     all.extend(free.iter().filter(|f| !wts.contains(f)).cloned());
     let facts = wt_facts(&all, &cwds);
@@ -464,27 +614,103 @@ pub fn survey(rules: &[CacheRule], wts: &[String], free: &[String], now: Ms) -> 
         .map(|found| CacheFound {
             found,
             wt: String::new(),
+            session: String::new(),
         })
         .collect();
     for wt in free {
         let f = facts.get(wt).copied().unwrap_or_default();
+        let b = between.iter().find(|b| !b.wt.is_empty() && b.wt == *wt);
         for p in crate::caches_in(wt) {
             let (size, newest) = crate::walk(&p);
-            if size > 0 {
-                caches.push(wt_cache(p, wt, size, newest, f, now));
+            if size == 0 {
+                continue;
+            }
+            caches.push(match b {
+                Some(b) => between_cache(p, wt, size, newest, b, works_in(&others, wt)),
+                None => wt_cache(p, wt, size, newest, f, now),
+            });
+        }
+    }
+    for b in between {
+        for t in &b.temps {
+            let works_here = works_in(&others, t);
+            for p in crate::temp_caches_in(t) {
+                if caches.iter().any(|c| c.found.path == p) {
+                    continue;
+                }
+                let (size, newest) = crate::walk(&p);
+                if size > 0 {
+                    caches.push(between_cache(p, t, size, newest, b, works_here));
+                }
             }
         }
     }
     let h = home();
-    caches.extend(
-        end_commands(&|t| find_tool(t).is_some(), &h)
-            .into_iter()
-            .map(|found| CacheFound {
-                found,
-                wt: String::new(),
-            }),
-    );
+    let mut cmds: Vec<CacheFound> = end_commands(&|t| find_tool(t).is_some(), &h)
+        .into_iter()
+        .map(|found| CacheFound {
+            found,
+            wt: String::new(),
+            session: String::new(),
+        })
+        .collect();
+    if cmds.iter().any(|c| c.found.path.starts_with("docker")) {
+        let (d, vm) = crate::diskmap::command_sizes(&h);
+        size_commands(&mut cmds, d, vm);
+    }
+    caches.extend(cmds);
     Survey { caches, facts }
+}
+
+/// Bytes in G, one decimal, as rush's notes say sizes.
+pub(crate) fn gigs(b: i64) -> String {
+    format!("{:.1}G", b as f64 / (1u64 << 30) as f64)
+}
+
+/// The commands' rows sized by what docker says it could free and what a
+/// trim gives colima's VM disk back, and said when docker doesn't answer
+/// or colima's disk is nearly full inside (docker hangs then). The images
+/// docker could free are all it doesn't use, the volumes named ones too:
+/// what the prunes free is at most that.
+pub fn size_commands(
+    cmds: &mut [CacheFound],
+    d: Option<crate::diskmap::DockerReclaim>,
+    vm: Option<crate::diskmap::VmDisk>,
+) {
+    let full = vm.filter(|v| v.full()).map(|v| {
+        format!(
+            "colima's disk is full inside ({} left): docker may hang until something goes",
+            gigs(v.avail)
+        )
+    });
+    for c in cmds.iter_mut() {
+        let How::Run(args) = c.found.how else {
+            continue;
+        };
+        let size = if args == COLIMA_TRIM {
+            vm.map(|v| v.slack())
+        } else {
+            d.map(|d| match args {
+                a if a == DOCKER_OLD_IMAGE_PRUNE => d.images,
+                a if a == DOCKER_BUILDER_PRUNE => d.build,
+                a if a == DOCKER_VOLUME_PRUNE => d.volumes,
+                _ => 0,
+            })
+        };
+        c.found.size = size.unwrap_or(0).max(0);
+        let docker = args.first() == Some(&"docker");
+        if docker && d.is_none() {
+            c.found.note += "; docker didn't answer: not running, or hung";
+        }
+        if let Some(f) = &full
+            && (docker || args == COLIMA_TRIM)
+        {
+            c.found.note += &format!("; {f}");
+        }
+        if args == COLIMA_TRIM && size.is_some() {
+            c.found.note += "; more once the prunes above have run";
+        }
+    }
 }
 
 /// Removes what Clean up offered, as it was decided: a command run, a
@@ -733,14 +959,94 @@ mod tests {
             [
                 "pnpm store prune",
                 "docker image prune -f",
-                "docker builder prune -f"
+                "docker image prune -a -f --filter until=168h",
+                "docker builder prune -f",
+                "docker volume prune -f"
             ]
         );
         assert!(end_commands(&all, &home).iter().all(|c| c.ok));
         assert!(!colima(&home));
         std::fs::create_dir(d.path().join(".colima")).unwrap();
         assert!(colima(&home));
-        assert!(end_commands(&all, &home)[1].note.contains("trims its disk"));
+        let with_colima = end_commands(&all, &home);
+        assert!(with_colima[1].note.contains("trims its disk"));
+        assert_eq!(
+            with_colima.last().map(|c| c.path.as_str()),
+            Some("colima ssh -- sudo fstrim -a"),
+            "the trim runs last, after docker has freed"
+        );
+        let docker_only = |t: &str| t == "docker";
+        assert!(
+            !names(end_commands(&docker_only, &home))
+                .iter()
+                .any(|p| p.starts_with("colima")),
+            "no trim without colima's command"
+        );
+        let asks: Vec<String> = with_colima
+            .iter()
+            .filter(|c| matches!(c.how, How::Run(a) if asks_you(a)))
+            .map(|c| c.path.clone())
+            .collect();
+        assert_eq!(asks, ["docker volume prune -f"]);
+    }
+
+    // Docker's rows take what docker says it could free, the trim what
+    // colima's file holds beyond what's used; a full VM and a docker that
+    // doesn't answer are said.
+    #[test]
+    fn sizes_the_commands() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir(d.path().join(".colima")).unwrap();
+        let home = s(d.path());
+        let all = |_: &str| true;
+        let rows = || -> Vec<CacheFound> {
+            end_commands(&all, &home)
+                .into_iter()
+                .map(|found| CacheFound {
+                    found,
+                    wt: String::new(),
+                    session: String::new(),
+                })
+                .collect()
+        };
+        let size_of = |v: &[CacheFound], p: &str| {
+            v.iter()
+                .find(|c| c.found.path == p)
+                .map(|c| (c.found.size, c.found.note.clone()))
+                .unwrap()
+        };
+        const G: i64 = 1 << 30;
+        let dock = crate::diskmap::DockerReclaim {
+            images: 15 * G,
+            build: 2 * G,
+            volumes: 45 * G,
+        };
+        let full = crate::diskmap::VmDisk {
+            file: 75 * G,
+            size: 79 * G,
+            used: 75 * G,
+            avail: G / 2,
+        };
+        let mut v = rows();
+        size_commands(&mut v, Some(dock), Some(full));
+        assert_eq!(
+            size_of(&v, "docker image prune -a -f --filter until=168h").0,
+            15 * G
+        );
+        assert_eq!(size_of(&v, "docker builder prune -f").0, 2 * G);
+        assert_eq!(size_of(&v, "docker volume prune -f").0, 45 * G);
+        assert_eq!(size_of(&v, "docker image prune -f").0, 0);
+        let (trim, note) = size_of(&v, "colima ssh -- sudo fstrim -a");
+        assert_eq!(trim, 0, "nothing to trim while it's full");
+        assert!(note.contains("full inside (0.5G left)"), "{note}");
+        let mut v = rows();
+        size_commands(&mut v, None, None);
+        let (size, note) = size_of(&v, "docker volume prune -f");
+        assert_eq!(size, 0);
+        assert!(note.contains("docker didn't answer"), "{note}");
+        let pnpm = size_of(&v, "pnpm store prune");
+        assert_eq!(pnpm.0, 0);
+        assert!(!pnpm.1.contains("docker"), "{}", pnpm.1);
     }
 
     #[test]

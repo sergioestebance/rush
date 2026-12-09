@@ -1,7 +1,7 @@
      !
     ▄▄▄▄      rush   ● 1 needs you   ✻ 2 working                                                                                                                                               default
    ▀▀▀▀▀▀      Agents   Projects   Harnesses   Settings                                                                                                                  0% cpu · – · 37.0G free · 80%
-    RUSH      General   Usage   Keys   Plugins   Updates   Remote   [ ]
+    RUSH      General   Usage   Keys   Plugins   Updates   Remote   Disk   [ ]
    ▀▀▀▀▀▀
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
   What rush does on its own to save tokens and money, and to keep agents in check.
@@ -26,9 +26,12 @@
                            │     after                              ‹ 3 in a row   ›                                                    │ then lapse.
                            │   Trim command output                  ‹ on           ›                                                    │
                            │     longer than                        ‹ 600 lines    ›                                                    │
+                           │     or more than                       ‹ 16 KB        ›                                                    │
                            │   Shrink images agents read            ‹ on           ›                                                    │
                            │     images cost at most                ‹ 1,568 tokens ›                                                    │
                            │     contact sheet after                ‹ 8 images     ›                                                    │
+                           │   Stop messaging full subagents        ‹ 150k tokens  ›                                                    │
+                           │   Subagents that name no model         ‹ Sonnet       ›                                                    │
                            │                                                                                                            │
                            │ Emeritus · off until you turn it on; reaches a running agent at its next start                             │
                            │   Hand over near the end of context    ‹ off          ›                                                    │
@@ -41,9 +44,6 @@
                            │   Agents at once                       ‹ no cap       ›                                                    │
                            │   When you're away                     ‹ off          ›                                                    │
                            │                                                                                                            │
-                           │ Advisor                                                                                                    │
-                           │   Advisor                              ‹ off          ›                                                    │
-                           │                                                                                                            │
-    1 of 25 ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+    1 of 28 ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
   space switch  ·  enter choose  ·  ? details  ·  ctrl+↑↓ section  ·  [ ] page  ·  esc back
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────

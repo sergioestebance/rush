@@ -6,7 +6,10 @@
 //! binning it would lose anything; temp work and what agents left behind.
 //! Port of internal/fleet. See DESIGN.md "Contracts".
 
+mod built;
 mod caches;
+pub mod disk;
+mod diskmap;
 mod emeritus;
 mod folder;
 mod git;
@@ -28,12 +31,23 @@ mod verdict;
 mod watch;
 mod worktree;
 
-pub use caches::{CACHE_NAMES, caches_in, remove_cache, walk};
+pub use built::{
+    ProcTarget, ScratchTarget, is_target, process_targets, scratch_targets, tie_targets,
+    tie_targets_with,
+};
+pub use caches::{
+    CACHE_NAMES, CACHE_TAG, cache_tagged, caches_in, remove_cache, temp_caches_in, walk,
+};
+pub use diskmap::{
+    BIG, DockerReclaim, HomeMap, MAP_FOR, UNTOUCHED, Untouched, VmDisk, classify, colima_disk,
+    command_sizes, docker_reclaim, home_map, load_map, map_home, may_be_yours, parse_df,
+    parse_docker_df, parse_size, save_map,
+};
 pub use folder::{Commit, Folder, GitState, check_folder, folder_wants, git_state, short_remote};
 pub use git::git_at;
 pub use hosted::{
     Away, HostConfig, HostInfo, HostTask, Hosts, Limit, NoHosts, Retry, away_detail, clock,
-    host_root, is_temp, is_temp_dir, needs_decisions, temp_dir, temp_root, use_hosts,
+    host_root, is_temp, is_temp_dir, needs_decisions, temp_dir, temp_roots, use_hosts,
 };
 pub use hostfiles::InfoFiles;
 pub use left::{
@@ -44,8 +58,8 @@ pub use loader::{
     Handle, Loader, ProcSource, STUCK_NEEDS, Snapshot, System, background_kind, is_print,
 };
 pub use logins::{
-    AccountView, Link, LoginView, chain, freshest, left as window_left, next_login, reading_key,
-    urgency, week,
+    AccountView, EARLY_GAP, Link, LoginView, SWITCH_GAP, auto_next, chain, freshest,
+    left as window_left, logins as login_views, next_login, reading_key, urgency, week,
 };
 pub use machine::{
     Leftover, Machine, ProcRow, Reaper, Role, machine_rows, orphan_label, shell_cmd,
@@ -54,19 +68,20 @@ pub use orphans::{ORPHAN_IDLE, TempOrphan, find_temp_orphans, remove_temp_orphan
 pub use pr::{as_linked, find_pr, from_linked, from_status};
 pub use predicates::*;
 pub use rules::{
-    BUILT_IN, BuiltIn, CacheRule, FoundCache, How, RULES_FILE, cache_rules, decide, go_mod_cache,
-    learn, learn_from_plan, may_be_rule, measure_caches, read_rules, remove_rule_cache, rule_for,
-    rules_with,
+    BUILT_IN, BuiltIn, CacheRule, FoundCache, How, RULES_FILE, accepted_cache_rules, as_disk_rule,
+    cache_rules, decide, go_mod_cache, learn, learn_from_plan, make_rule, may_be_rule,
+    measure_caches, read_rules, remove_rule_cache, rule_for, rules_with, take_learned_in,
 };
 pub use sweep::{
-    CacheFound, DAY, DOCKER_BUILDER_PRUNE, DOCKER_IMAGE_PRUNE, HOUR, NEVER_TOUCH, PNPM_PRUNE,
-    Survey, WT_IDLE, WtFacts, colima, end_commands, find_tool, never_touch, never_touch_big,
-    newest_outside, process_cwds, remove_found, remove_tree, run_command, span, survey, works_in,
-    wt_cache, wt_facts,
+    Between, COLIMA_TRIM, CacheFound, DAY, DOCKER_BUILDER_PRUNE, DOCKER_IMAGE_PRUNE,
+    DOCKER_OLD_BUILD_PRUNE, DOCKER_OLD_IMAGE_PRUNE, DOCKER_VOLUME_PRUNE, HOUR, NEVER_TOUCH,
+    PNPM_PRUNE, Survey, WT_IDLE, WtFacts, asks_you, between_cache, colima, end_commands, find_tool,
+    never_touch, never_touch_big, newest_outside, process_cwds, process_cwds_but, remove_found,
+    remove_tree, run_command, span, survey, works_in, wt_cache, wt_facts,
 };
 pub use temp::{
-    TempSize, TempSizes, clean_stale_temp, clean_temp, disk_usage, disk_usage_background,
-    remove_temp_entry, temp_dirs,
+    Space, TempSize, TempSizes, clean_stale_temp, clean_temp, disk_space, disk_space_background,
+    disk_usage, disk_usage_background, paced, remove_temp_entry, temp_dirs,
 };
 pub use triage::{Class, Triage, noise};
 pub use verdict::{
@@ -86,6 +101,8 @@ mod tests_disk;
 mod tests_git;
 #[cfg(test)]
 mod tests_logins;
+#[cfg(test)]
+mod tests_sizes;
 
 // Every test runs in a throwaway home (rush-testenv).
 #[cfg(test)]

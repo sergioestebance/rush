@@ -162,11 +162,14 @@ const ONLINE_EVERY: Duration = Duration::from_secs(5);
 pub const TASKS_PROMPT: &str = "You are running inside rush, which shows your task list (todo list or plan) to the user live. For any work with more than two steps, write the steps to your task list before starting, keep exactly one in progress, and mark each done as you finish it.";
 
 /// What rush tells an agent of its scratch folder, with $keep (what it
-/// tells of its kept folder, or nothing) between.
+/// tells of its kept folder, or nothing) between; $or_keep offers the kept
+/// folder for worktrees too, or nothing.
 macro_rules! scratch_prompt {
-    ($keep:expr) => {
+    ($or_keep:expr, $keep:expr) => {
         concat!(
-            "Put scratch files (clones, downloads, builds, caches) in $TMPDIR, never /tmp or elsewhere outside the project: $TMPDIR is this session's own, and what's there may be cleaned up whenever nothing has it open. ",
+            "Put scratch files (clones, downloads, builds, caches) in $TMPDIR, never straight in /tmp or elsewhere outside the project. $TMPDIR is this session's own and short-lived: what's there may be cleaned up whenever nothing has it open, at reboot, or once it has gone unused for a few days. So never put a git worktree, or anything with work not yet committed, in $TMPDIR: make worktrees in the repository's .claude/worktrees",
+            $or_keep,
+            ". ",
             $keep,
             "To try something on a copy of a big folder you already have (a build, a checkout), clone it (cp -cR on macOS, cp -R --reflink=auto on Linux) rather than building a fresh one for each try: a clone takes no space until its files change.\n\nWhen rush itself did something odd (a message held, a restart, an agent woken or stopped), `rush why $RUSH_SESSION` and `rush events -h` say what it did and why."
         )
@@ -176,13 +179,14 @@ macro_rules! scratch_prompt {
 /// What every agent rush runs is told, watched or not: where scratch files
 /// go, where what's worth keeping goes, and how to ask rush what it did.
 pub const SCRATCH_PROMPT: &str = scratch_prompt!(
+    ", or in $RUSH_KEEP",
     "Put what you or the user may want to look at again (screenshots, outputs, logs, reports, bench results) in $RUSH_KEEP: it stays after the session is done, for 30 days after it was last touched. "
 );
 
 /// The scratch prompt of a session with no kept folder: one run through a
 /// program of its own, which starts its agent where $RUSH_KEEP isn't set
 /// and its folder can't be reached.
-pub const SCRATCH_PROMPT_UNKEPT: &str = scratch_prompt!("");
+pub const SCRATCH_PROMPT_UNKEPT: &str = scratch_prompt!("", "");
 
 /// Tells a watched agent that a shell block in its reply is a box the user
 /// can run in place, so it hands them commands that way, and that a block
@@ -223,6 +227,13 @@ type NetSaid = Arc<dyn Fn(&str, SystemTime) + Send + Sync>;
 type HealthFailed = Arc<dyn Fn(&str, &str) + Send + Sync>;
 type Titler = Arc<dyn Fn(&Registry, &str, &str) -> String + Send + Sync>;
 
+/// After how many messages of yours a session's title is looked at again,
+/// how many of the latest a model is given for that, and how much of each
+/// is kept, in characters. Rust-only.
+const RETITLE_EVERY: u32 = 4;
+const TITLE_RECENT: usize = 4;
+const TITLE_KEPT_CHARS: usize = 600;
+
 /// What the host asks of the world beyond the session, replaced in tests
 /// (Go's package variables mayGo, netproofFail, netproofAnswer, titler).
 #[derive(Clone)]
@@ -234,6 +245,10 @@ pub struct Hooks {
     pub health_answered: Arc<dyn Fn(&str) + Send + Sync>,
     /// A short title for a first message; empty when it can't.
     pub titler: Option<Titler>,
+    /// A title for a session that has gone on, from title::again_prompt's
+    /// words: the one it has when it's still about that; empty when it
+    /// can't. Rust-only.
+    pub retitler: Option<Titler>,
     /// A summary of an agent's long message to another for the feed;
     /// empty when it can't (feedSummer).
     pub feed_summer: Option<Titler>,
@@ -303,6 +318,7 @@ impl Hooks {
             }),
             health_answered: Arc::new(|k| rush_state::health::answered(k, Time::now())),
             titler: Some(Arc::new(crate::title::title)),
+            retitler: Some(Arc::new(crate::title::retitle)),
             feed_summer: Some(Arc::new(crate::feed::summary)),
             retry_base: Duration::from_secs(15),
             online_every: ONLINE_EVERY,
@@ -326,6 +342,7 @@ impl Hooks {
             health_failed: Arc::new(|_, _| {}),
             health_answered: Arc::new(|_| {}),
             titler: None,
+            retitler: None,
             feed_summer: None,
             ..Hooks::wired()
         }
@@ -503,6 +520,12 @@ pub(crate) struct State {
     /// the agent was told is stale (views::sweep).
     views_armed: bool,
     views_told: HashMap<String, i64>,
+    /// The agent's task list as its calls leave it, and how long it has
+    /// left it alone (taskwatch).
+    task_watch: crate::taskwatch::Watch,
+    /// The files its edits changed, for the list's WORK column (work.rs,
+    /// Rust-only).
+    work_files: crate::work::Files,
     quit: bool,
     /// info.json as last written, but for what changes on every message
     /// (see INFO_EVERY), when, and the latest info not written yet.
@@ -519,6 +542,8 @@ pub(crate) struct State {
     /// being tried (server/upgrade.rs).
     upgrade_due: bool,
     upgrading: bool,
+    /// Tries the move has had, its agent busy a moment each (Busy).
+    upgrade_tries: u32,
     /// Its socket's listener, by number: what a move keeps open.
     listen_fd: i32,
 }
@@ -641,6 +666,10 @@ pub fn run_with(reg: Registry, hooks: Hooks, id: &str) -> Result<(), String> {
     let sh = h.0.clone();
     {
         let mut st = sh.lock();
+        // What it has done, as the last host kept it (work.rs, Rust-only).
+        let (tasks, files) = crate::work::load(id);
+        st.info.work = crate::work::of(&tasks, &files);
+        (st.task_watch, st.work_files) = (tasks, files);
         if let Ok(old) = crate::client::read_info_file(id) {
             st.info.generation = old.generation + 1;
             st.turn = old.turn;
@@ -901,6 +930,8 @@ fn build(reg: Registry, hooks: Hooks, mut cfg: Config) -> (Host, Receiver<Msg>) 
         turn_changes: Vec::new(),
         views_armed: false,
         views_told: HashMap::new(),
+        task_watch: crate::taskwatch::Watch::default(),
+        work_files: crate::work::Files::default(),
         quit: false,
         info_key: Vec::new(),
         info_at: None,
@@ -910,6 +941,7 @@ fn build(reg: Registry, hooks: Hooks, mut cfg: Config) -> (Host, Receiver<Msg>) 
         em: Em::default(),
         upgrade_due: false,
         upgrading: false,
+        upgrade_tries: 0,
         listen_fd: -1,
     };
     let sh = Arc::new_cyclic(|me| Shared {
@@ -1771,12 +1803,24 @@ impl Host {
                 .filter_map(|(n, d)| RawJson::new(d.get()).ok().map(|d| (n.clone(), d)))
         };
         o.agents = plugin_agents().collect();
+        // Every other model rush runs, as the harness's own subagent types
+        // where it can register them, rush answering a call for one
+        // (native.rs, Rust-only).
+        let native = crate::native::native(&self.reg, &kind);
+        if native {
+            o.others = crate::native::others_of(&crate::native::offers(&self.reg, &kind));
+            o.delegate = Some(crate::native::delegate(self.reg.clone(), &c.id));
+        }
         let told = if self.reg.reads_as_claude(&kind) {
             // The agents it can hand work to are its own subagent types, by
             // name; a plugin's of the same name is the plugin's.
             o.agents = crate::agents::agent_defs(&self.reg, &kind);
             o.agents.extend(plugin_agents());
-            crate::agents::AGENTS_NOTE.to_string()
+            if o.others.is_empty() {
+                crate::agents::AGENTS_NOTE.to_string()
+            } else {
+                crate::native::CLAUDE_NOTE.to_string()
+            }
         } else {
             // Claude Code's own prompt tells it of pastes, and it reads
             // these skills itself.
@@ -1785,8 +1829,12 @@ impl Host {
                 // No tools: its shell, through the stand-ins. MCP is the
                 // harness's, whichever provider rides it.
                 crate::agents::agents_prompt(&self.reg, h.as_str())
+            } else if native && !o.others.is_empty() {
+                crate::native::CODEX_NOTE.to_string()
             } else {
-                crate::agents::TOOLS_NOTE.to_string()
+                // Its own subagents can't take other models: rush's tool
+                // starts them, said as its own (native.rs).
+                crate::native::OTHERS_NOTE.to_string()
             };
             o.skill_roots = crate::agents::skill_roots(&self.reg, &c.cwd);
             format!("{told}\n\n{PASTES_PROMPT}")
@@ -2156,6 +2204,35 @@ impl Host {
         }
     }
 
+    /// Tells the agent, as a notice at its next tool call, of a task list
+    /// it has worked past without touching (taskwatch): only an agent
+    /// that takes rush's notices is told. The list is watched either way,
+    /// so one that starts taking them is told of the list as it stands.
+    fn tasks_stale(&self, st: &mut State, m: &event::Message) {
+        let Some(note) = st.task_watch.saw(m) else {
+            return;
+        };
+        if !st.info.inbox {
+            return;
+        }
+        if crate::inbox::tell(&st.cfg.id, crate::inbox::MAIN_NOTICE, &note).is_ok() {
+            self.event(st, "tasks-stale", json!({"note": note}));
+        }
+    }
+
+    /// Counts what the session has done for the list's WORK column, kept
+    /// in work.json as it changes (work.rs, Rust-only): its task list, as
+    /// tasks_stale has just taken the message in, and the files its edits
+    /// changed. The info goes out with the message's.
+    fn work_saw(st: &mut State, m: &event::Message) {
+        let files = st.work_files.saw(m);
+        if !st.task_watch.take_changed() && !files {
+            return;
+        }
+        st.info.work = crate::work::of(&st.task_watch, &st.work_files);
+        crate::work::save(&st.cfg.id, &st.task_watch, &st.work_files);
+    }
+
     /// An event for each view greyed or put away, for `rush why`: by says
     /// what looked ("the clock", "turn end").
     fn views_events(&self, st: &State, g: &crate::views::Greyed, by: &str) {
@@ -2196,13 +2273,28 @@ impl Host {
     }
 
     /// The line on the stale views put at the end of the agent's next
-    /// message, "" for none: it names each greyed view still there.
+    /// message, "" for none: it names each greyed view still there. An
+    /// agent that takes rush's notices at its tool calls (Info.inbox) is
+    /// told there instead, as rush's word, and your message goes as you
+    /// wrote it (Rust-only: agents took the line for yours).
     fn views_note(&self, st: &State) -> String {
         let names = crate::views::greyed_names(&st.cfg.id);
         if names.is_empty() || rush_state::Store::load().config.views_off {
             return String::new();
         }
-        crate::viewstale::note(&names)
+        let note = crate::viewstale::note(&names);
+        if st.info.inbox {
+            let waiting = std::fs::read_to_string(
+                crate::inbox::inbox_dir(&st.cfg.id).join(crate::inbox::MAIN_NOTICE),
+            )
+            .unwrap_or_default();
+            if waiting.contains(&note)
+                || crate::inbox::tell(&st.cfg.id, crate::inbox::MAIN_NOTICE, &note).is_ok()
+            {
+                return String::new();
+            }
+        }
+        note
     }
 
     fn arm_views_always(&self, st: &mut State) {
@@ -2284,8 +2376,12 @@ impl Host {
             st.cfg.name_first = false;
             st.cfg.name = n.clone();
             st.info.name = n.clone();
+            st.cfg.title_first = crate::views::cut(text.trim(), TITLE_KEPT_CHARS);
             self.save_config(&st);
             self.retitle(&mut st, &n, text);
+        } else if exchange.is_none() {
+            // A message of yours: every few, its name is looked at again.
+            self.note_said(&mut st, text);
         }
         let waiting = st
             .info
@@ -3337,6 +3433,26 @@ impl Host {
                     self.publish(&mut st);
                 }
             }
+            // Stop while it waits to try again after a provider's error
+            // gives the retry up (Rust-only: the stop went to an agent with
+            // no turn to stop, and it tried again all the same): the wait
+            // is moot, and it says so till your next message, which
+            // carries it on.
+            "interrupt"
+                if st.info.state == "idle"
+                    && st.info.retry.as_ref().is_some_and(|r| !r.gave_up) =>
+            {
+                st.generation += 1;
+                let mut r = st.info.retry.take().unwrap_or_default();
+                r.gave_up = true;
+                r.why = "you stopped it trying again".into();
+                r.next = Time::default();
+                r.offline = false;
+                r.proof = false;
+                st.info.retry = Some(r);
+                self.publish(&mut st);
+                return Ok(());
+            }
             "without" => {
                 // What the agent's told of is fixed for its process, so it
                 // takes hold when one next starts: right away when idle.
@@ -3801,6 +3917,8 @@ impl Host {
                     st.w.unheard = None;
                 }
                 self.shell_calls(st, &m);
+                self.tasks_stale(st, &m);
+                Self::work_saw(st, &m);
                 self.sub_message(st, &m);
                 self.on_message(st, &m);
             }
@@ -4219,6 +4337,12 @@ impl Host {
             let gone = st.info.away.as_ref().is_some_and(Away::gone);
             if l.ask && gone && self.away_switches(st) {
                 // Nobody's there to say: it carries on at the reset.
+                l.continue_ = true;
+                l.ask = false;
+            }
+            if l.ask && st.cfg.meta.get("spawnedBy").is_some_and(|s| !s.is_empty()) {
+                // A subagent's agent waits on it, not you: it carries on
+                // at the reset, as the agent that started it can't say.
                 l.continue_ = true;
                 l.ask = false;
             }
@@ -4663,18 +4787,102 @@ impl Host {
         let h = self.clone();
         self.go("title", move |_| {
             let t = titler(&h.reg, &kind, &text);
-            if t.is_empty() {
-                return;
-            }
-            let mut st = h.lock();
-            if st.cfg.name != auto {
-                return;
-            }
-            st.cfg.name = t.clone();
-            st.info.name = t;
-            h.save_config(&st);
-            h.publish(&mut st);
+            h.take_title(&auto, &t, false);
         });
+    }
+
+    /// Counts a message of yours toward naming the session again, and
+    /// keeps it for that: after every RETITLE_EVERY, a model is asked
+    /// whether its title still says what it's about (retitle_again). Not
+    /// rush's own notes to carry on after a restart, nor the first
+    /// message again, which named it. Rust-only.
+    fn note_said(&self, st: &mut State, text: &str) {
+        let said = text.trim();
+        if said.is_empty() || crate::revive::is_rush_note(text) || text == st.cfg.prompt {
+            return;
+        }
+        let c = &mut st.cfg;
+        c.title_recent
+            .push(crate::views::cut(said, TITLE_KEPT_CHARS));
+        if c.title_recent.len() > TITLE_RECENT {
+            c.title_recent.remove(0);
+        }
+        c.title_since += 1;
+        let due = c.title_since >= RETITLE_EVERY;
+        if due {
+            c.title_since = 0;
+        }
+        self.save_config(st);
+        if due {
+            self.retitle_again(st);
+        }
+    }
+
+    /// The name a model may swap for another, and what it's told of the
+    /// session to decide (title::again_prompt): only a name a model gave
+    /// it (cfg.auto_title), or the one made of its first message's words;
+    /// None for a name you set, which stays.
+    fn retitle_ask(st: &State) -> Option<(String, String)> {
+        let c = &st.cfg;
+        let worded = name_from(&c.prompt);
+        let auto = if !c.auto_title.is_empty() && c.name == c.auto_title {
+            c.auto_title.clone()
+        } else if !worded.is_empty() && c.name == worded {
+            worded
+        } else {
+            return None;
+        };
+        if c.title_recent.is_empty() {
+            return None;
+        }
+        let first = if c.prompt.is_empty() {
+            &c.title_first
+        } else {
+            &c.prompt
+        };
+        let text = crate::title::again_prompt(&auto, first, &c.title_recent);
+        Some((auto, text))
+    }
+
+    /// Asks a model whether the session's title still says what it's
+    /// about, and takes its new one when it doesn't (take_title).
+    fn retitle_again(&self, st: &mut State) {
+        let Some(titler) = self.hooks.retitler.clone() else {
+            return;
+        };
+        let Some((auto, text)) = Self::retitle_ask(st) else {
+            return;
+        };
+        let kind = st.cfg.kind.clone();
+        let h = self.clone();
+        self.go("retitle", move |_| {
+            let t = titler(&h.reg, &kind, &text);
+            h.take_title(&auto, &t, true);
+        });
+    }
+
+    /// Names the session t, a model's title, when its name is still auto,
+    /// the one the model was asked about: never over a name set
+    /// meanwhile. again: it had a model's title already, so the same one
+    /// back changes nothing, and a new one is logged as `retitled`.
+    /// Whether it was renamed.
+    fn take_title(&self, auto: &str, t: &str, again: bool) -> bool {
+        if t.is_empty() || again && crate::title::same_title(t, auto) {
+            return false;
+        }
+        let mut st = self.lock();
+        if st.cfg.name != auto {
+            return false;
+        }
+        st.cfg.name = t.to_string();
+        st.cfg.auto_title = t.to_string();
+        st.info.name = t.to_string();
+        self.save_config(&st);
+        if again {
+            self.event(&st, "retitled", json!({"from": auto, "to": t}));
+        }
+        self.publish(&mut st);
+        true
     }
 
     /// Gives a new session asking for one its own worktree, before its

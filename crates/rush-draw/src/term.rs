@@ -39,10 +39,18 @@ use crate::canvas::Canvas;
 // drops them, keys and all), so that's left off: a terminal without the
 // kitty keyboard sends ctrl+\ ] ^ _ as the bytes 0x1c-0x1f, which
 // input.rs names as bubbletea does.
-const ENTER: &str = "\x1b[?1049h\x1b[?25l\x1b[?1003h\x1b[?1006h\x1b[?2004h\x1b[?1004h\x1b[>3u";
+//
+// Rust-only: private mode 5387 says rush has menus of its own for the
+// links it shows. Terminal Decline answers a right click on a link or a
+// path with its own menu even while a program takes the mouse, unless
+// the program sets this; then the click comes here, as it does in every
+// other terminal, and rush's menu is the one that opens everywhere. A
+// terminal that doesn't know the mode ignores it.
+const ENTER: &str =
+    "\x1b[?1049h\x1b[?25l\x1b[?1003h\x1b[?1006h\x1b[?5387h\x1b[?2004h\x1b[?1004h\x1b[>3u";
 // The same undone, in reverse; the cursor shown again.
 const LEAVE: &str =
-    "\x1b[<1u\x1b[?1004l\x1b[?2004l\x1b[?1006l\x1b[?1003l\x1b[0m\x1b[?25h\x1b[?1049l";
+    "\x1b[<1u\x1b[?1004l\x1b[?2004l\x1b[?5387l\x1b[?1006l\x1b[?1003l\x1b[0m\x1b[?25h\x1b[?1049l";
 
 // Whether the terminal is set up, so drop and the panic hook give it back
 // once between them.
@@ -617,9 +625,10 @@ pub(crate) fn links_ok(tty: bool, env: impl Fn(&str) -> Option<String>) -> bool 
     !set("NO_COLOR") && set("CLICOLOR_FORCE")
 }
 
-/// The link a cell is written with: none for a quiet one, rush's alone.
+/// The link a cell is written with: none for a quiet one or one of
+/// rush's own scheme, which are rush's alone (Link::is_written).
 pub(crate) fn written(l: Link) -> Link {
-    if l.is_quiet() { Link::NONE } else { l }
+    if l.is_written() { l } else { Link::NONE }
 }
 
 /// The cells of next to write over prev: ratatui's Buffer::diff, with a
@@ -760,7 +769,7 @@ mod tests {
         });
         let (nb, nl) = frame(6, |c| {
             c.put_str(0, 0, "ab ", Style::default(), 6);
-            c.put_str(3, 0, "cd", Style::default().linked("rush:agent/a"), 6);
+            c.put_str(3, 0, "cd", Style::default().linked("https://a.example"), 6);
         });
         assert!(diff(&pb, &pl, &nb, &nl, false).is_empty());
         let ups = diff(&pb, &pl, &nb, &nl, true);
@@ -784,10 +793,32 @@ mod tests {
         drop(out);
         let s = String::from_utf8(got.take()).unwrap();
         assert!(
-            s.starts_with("\x1b]8;;rush:agent/a\x1b\\\x1b[1;4Hcd"),
+            s.starts_with("\x1b]8;;https://a.example\x1b\\\x1b[1;4Hcd"),
             "{s:?}"
         );
         assert!(s.ends_with("\x1b]8;;\x1b\\"), "{s:?}");
+        // A link of rush's own scheme is rush's alone: a cell that only
+        // gained one isn't written again, as no OSC 8 goes round it.
+        let (ob, ol) = frame(6, |c| {
+            c.put_str(0, 0, "ab ", Style::default(), 6);
+            c.put_str(3, 0, "cd", Style::default().linked("rush:agent/a"), 6);
+        });
+        assert!(!ol[3].is_none() && written(ol[3]).is_none());
+        assert!(diff(&pb, &pl, &ob, &ol, true).is_empty());
+    }
+
+    // Each mode set going in is reset coming out, the one that says
+    // rush has its own link menus among them.
+    #[test]
+    fn leaving_resets_what_entering_set() {
+        let set: Vec<&str> = ENTER
+            .split("\x1b[?")
+            .filter_map(|m| m.strip_suffix('h'))
+            .collect();
+        assert!(set.contains(&"1003") && set.contains(&"5387"), "{set:?}");
+        for m in set.iter().filter(|m| **m != "25") {
+            assert!(LEAVE.contains(&format!("\x1b[?{m}l")), "{m}");
+        }
     }
 
     #[test]

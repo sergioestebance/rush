@@ -19,6 +19,7 @@ mod conn;
 mod feature;
 mod handoff;
 mod installed;
+pub mod others;
 mod registry;
 mod types;
 mod window;
@@ -29,6 +30,7 @@ pub use conn::*;
 pub use feature::*;
 pub use handoff::*;
 pub use installed::find;
+pub use others::{Delegate, DelegateCall, DelegateRef, OtherAgent};
 pub use registry::*;
 pub use types::*;
 pub use window::*;
@@ -124,6 +126,20 @@ impl std::fmt::Display for Gone {
 }
 
 impl std::error::Error for Gone {}
+
+/// An agent that can't be handed on this moment, mid-exchange with rush
+/// (a control request awaiting its reply): asked again shortly, it can.
+/// What it says is why (Rust-only).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Busy(pub String);
+
+impl std::fmt::Display for Busy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Busy {}
 
 /// A session's screen opened in another window, which takes it from this
 /// one (Go's ErrElsewhere).
@@ -256,6 +272,7 @@ pub trait Adapter: Send + Sync {
         history_tail_before_reader: HistoryTailBeforeReader;
         /// Reads its subagents' messages, for a replay.
         subagent_history_reader: SubagentHistoryReader;
+        history_window: HistoryWindow;
         quota_source: QuotaSource;
         reset_spender: ResetSpender;
         plan_reader: PlanReader;

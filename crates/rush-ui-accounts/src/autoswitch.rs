@@ -29,12 +29,10 @@ use crate::model::Model;
 const MIN: Ms = 60_000;
 const HOUR: Ms = 60 * MIN;
 
-/// How long after a switch rush waits before switching on its own again:
-/// the readings of both logins need time to catch up (switchGap).
-pub const SWITCH_GAP: Ms = 10 * MIN;
-/// How long it waits before moving early, while the one in use still has
-/// room (earlyGap).
-pub const EARLY_GAP: Ms = HOUR;
+// How long after a switch rush waits before switching on its own again
+// (switchGap), and before moving early while the one in use still has
+// room (earlyGap): the fleet's, which serve's switching shares.
+pub use rush_fleet::{EARLY_GAP, SWITCH_GAP};
 
 /// How many times more urgent another login must be than the one in use,
 /// with room still, to move to it; minRoom is how much room it must have
@@ -106,7 +104,9 @@ pub fn next_login(logins: &[LoginView], stopped: bool, now: Ms) -> Option<LoginV
     }
     others.sort_by(|a, b| urgency(&b.quota, now).total_cmp(&urgency(&a.quota, now)));
     let nearly = cur.quota.nearly_out("", usage::LEAD, now);
-    let out = stopped || cur.quota.used("") >= 100.0;
+    // Full with credits on hand isn't out: they pay until another
+    // account has room.
+    let out = stopped || (cur.quota.used("") >= 100.0 && !cur.quota.credits_pay());
     for o in &others {
         if o.quota.used("") >= SWITCH_AT || o.quota.nearly_out("", usage::LEAD, now) {
             continue;

@@ -140,6 +140,10 @@ pub struct Model {
     pub keys_disambiguated: bool,
     /// Where the open sheet's body landed on screen.
     pub sheet_at: (usize, usize),
+    /// The screen cell the mouse button being handled went down on, while
+    /// that press is handled: what it opens can sit by it (a link's
+    /// popover). None for a key (Rust-only).
+    pub click_at: Option<(usize, usize)>,
     /// The header tab under the pointer: (index, is a page).
     pub top_hover: Option<(usize, bool)>,
     /// The tabs' and pages' rows as last drawn, for the mouse.
@@ -248,6 +252,7 @@ impl Model {
             over: OverlayHit::default(),
             keys_disambiguated: false,
             sheet_at: (0, 0),
+            click_at: None,
             top_hover: None,
             header_text: Default::default(),
             edge: EdgePush::default(),
@@ -520,7 +525,7 @@ impl Model {
         match &self.tx {
             Some(tx) => {
                 v.tail = match &v.source {
-                    session::Source::Hosted | session::Source::Room => None,
+                    session::Source::Hosted => None,
                     src => {
                         let (open, resume) = match start {
                             Some((r, resume)) => (worker::Open::Reading(r), resume),
@@ -587,8 +592,13 @@ impl Model {
     /// alt, then the frame routes it (frame/keys.rs).
     pub fn key(&mut self, code: Key, mods: KeyMods) -> Step {
         let (code, mods) = crate::frame::keyname::mac_option(code, mods);
-        self.guarded(|m| m.press_key(&Press::new(code, mods)))
-            .step()
+        let p = Press::new(code, mods);
+        let held = crate::frame::keepundo::wipes(&p.s).then(|| self.box_texts());
+        let out = self.guarded(|m| m.press_key(&p)).step();
+        if let Some(held) = held {
+            self.note_wiped(held);
+        }
+        out
     }
 
     /// Picks the agent that has waited longest for you, so a stack of
@@ -667,11 +677,6 @@ impl Model {
                     // Peeking from a Session, enter opens the one picked,
                     // as it was (keys.go:386).
                     self.ext.calls.open_peeked()(self, i);
-                } else if self.open_room_for(&self.sel.clone()) {
-                    // A room, or one of its agents: the room opens
-                    // (keys.go:392), its box saying what's typed in it.
-                    let key = self.sel.clone();
-                    self.act(Act::OpenRoom(key));
                 } else if let Some(i) = self.selected() {
                     self.open(i);
                 }
@@ -721,17 +726,10 @@ impl Model {
         Out::Draw
     }
 
-    /// Into the picked agent's Session, its box taking the keys; a room's
-    /// row, or one of its agents, opens the room (focusPane,
+    /// Into the picked agent's Session, its box taking the keys (focusPane,
     /// rushmode.go:5291).
     fn focus_pane(&mut self) {
-        if self.open_room_for(&self.sel.clone()) {
-            // A room's row, or one of its agents: the room opens
-            // in the pane (switchFocus → focusPane → openRoomFor,
-            // rushmode.go:5295), so what's typed next goes to it.
-            let key = self.sel.clone();
-            self.act(Act::OpenRoom(key));
-        } else if let Some(i) = self.selected() {
+        if let Some(i) = self.selected() {
             self.open(i);
         }
     }
@@ -781,9 +779,17 @@ impl Model {
     }
 
     fn session_rows(&self) -> usize {
-        self.h
-            .saturating_sub(self.top_h() + session::HEAD_H + 1)
-            .max(1)
+        // A bare hosted view draws no Session header (BareTop).
+        let head = if self
+            .kept
+            .peek::<crate::header::BareTop>()
+            .is_some_and(|b| b.0.is_some())
+        {
+            0
+        } else {
+            session::HEAD_H
+        };
+        self.h.saturating_sub(self.top_h() + head + 1).max(1)
     }
 
     pub fn session_key(&mut self, s: &str) -> Step {
@@ -957,11 +963,29 @@ impl Model {
         self.now = self.clock.unwrap_or_else(now);
         crate::split::settle(self);
         let mut inexact = self.on_place();
+        let bare = !self.on_place() && self.ext.calls.hosted_bare.is_some_and(|f| f(self));
+        if !bare
+            && self
+                .kept
+                .peek::<crate::header::BareTop>()
+                .is_some_and(|b| b.0.is_some())
+        {
+            self.kept::<crate::header::BareTop>().0 = None;
+        }
         let mut out = if self.on_place() {
             self.spinning = false;
             self.place_frame()
         } else {
-            let mut out = self.header();
+            // A bare hosted view: its strip and agents in the header's
+            // place (session_core bare.rs).
+            let mut out = if bare {
+                let (w, h) = (self.w, self.h);
+                let top = self.ext.calls.bare_top()(self, w, h);
+                self.kept::<crate::header::BareTop>().0 = Some(top.len());
+                top
+            } else {
+                self.header()
+            };
             let head = out.len();
             let body_h = h.saturating_sub(head + 1);
             let (lw, pw) = crate::split::widths(self);
@@ -991,6 +1015,10 @@ impl Model {
                         },
                     );
                     out.extend(pane);
+                } else if bare {
+                    // Its one session, not read yet: no list to show.
+                    out.push(line([sp("  opening the session...", DIM)]));
+                    self.pane = None;
                 } else {
                     self.list_frame(&mut out, body_h, lw, true);
                     self.pane = None;
@@ -1215,36 +1243,36 @@ impl Model {
     fn session_frame(&mut self, out: &mut Vec<Line>, body_h: usize) {
         self.session_h = body_h;
         let (w, now, tick) = (self.w, self.now, self.tick);
-        let room = match &self.session {
-            Some(v) => self.ext.calls.pane_head()(self, &v.key),
-            None => return,
-        };
         let (beside, idle) = (self.in_pane, self.pane_idle);
         let Some(v) = self.session.as_mut() else {
             return;
         };
         (v.beside, v.idle) = (beside, idle);
-        let (a, conn) = match &room {
-            Some((a, conn)) => (Some(a), Some(conn.clone())),
-            None => (self.agents.iter().find(|a| a.key == v.key), None),
-        };
-        let mut head = session::header(a, v, w, now, &self.reg, conn);
+        let a = self.agents.iter().find(|a| a.key == v.key);
         let a_live = a.is_some_and(|a| a.job.live());
-        // The header's wash is its agent's harness and provider's colours
-        // (paneHeader's kind); a room's has none.
-        let kind = a
-            .filter(|_| room.is_none())
-            .map(|a| a.kind.as_str().to_string());
-        for i in 0..self.ext.session_head.len() {
-            let f = self.ext.session_head[i];
-            f(self, &mut head, w);
+        // A bare hosted view's strip, over it, names the session: it has
+        // no header of its own.
+        let bare = self
+            .kept
+            .peek::<crate::header::BareTop>()
+            .is_some_and(|b| b.0.is_some());
+        if !bare {
+            let mut head = session::header(a, v, w, now, &self.reg);
+            // The header's wash is its agent's harness and provider's
+            // colours (paneHeader's kind).
+            let kind = a.map(|a| a.kind.as_str().to_string());
+            for i in 0..self.ext.session_head.len() {
+                let f = self.ext.session_head[i];
+                f(self, &mut head, w);
+            }
+            if let Some(kind) = kind {
+                crate::frame::headerwash::wash_head(&self.reg, &kind, &mut head, w);
+            }
+            out.extend(head);
         }
-        if let Some(kind) = kind {
-            crate::frame::headerwash::wash_head(&self.reg, &kind, &mut head, w);
-        }
-        out.extend(head);
         let docks = self.docks(true, self.w);
-        let rows = body_h.saturating_sub(session::HEAD_H + docks.len());
+        let head_h = if bare { 0 } else { session::HEAD_H };
+        let rows = body_h.saturating_sub(head_h + docks.len());
         if let Some(v) = self.session.as_mut() {
             v.top = out.len();
         }
@@ -1879,13 +1907,6 @@ impl Model {
             Msg::App(note) => self.note(note),
         };
         self.keep_undo(g);
-        // An #intervene @agent waiting for its chat (model.go:933
-        // interveneReady).
-        let st = if self.ext.calls.intervene_ready()(self) {
-            Step::Draw
-        } else {
-            st
-        };
         // A hosted view stays on its session (pinHosted).
         if self.ext.calls.hosted_pin()(self) && st == Step::Idle {
             return Step::Draw;

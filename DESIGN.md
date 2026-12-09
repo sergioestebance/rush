@@ -43,6 +43,15 @@ speed or memory claim has a number behind it.
   `Canvas::keep`), and what several parts of one frame each ask (the
   accounts, which read folders on disk) is asked once a frame
   (rush-ui `frame/framememo.rs`).
+  The header's Changes and Memory counts are the exception that proves
+  it: they sum every edit of the conversation. A 870-turn session
+  (1,109 files edited) with three subagents streaming changed its steps
+  several times a second, so the memo of its edits never held, and
+  `sample` of the UI showed 46% of each ~300 ms frame working them out
+  again and copying them to count. Edits that took 10 ms or more to work
+  out are now kept a second (or ten times what they took) while the same
+  session's steps move on, and the Memory count sums them in place
+  (rush-ui-session-core `changes.rs` `of_open`, `memory_stat`).
 - **Same look.** Screens copy the Go TUI exactly (`docs/screenshots`,
   `internal/ui/style.go`, `internal/convo/style.go`). Same keys, same words.
 
@@ -61,24 +70,24 @@ speed or memory claim has a number behind it.
 | `rush-host`   | the host: the process a rush-mode session lives in (`rush host run <id>`), its socket protocol, the UI's client to it, its per-agent watching (sleep, away, stalls, hung shells, long tasks, answers spawned agents owe), spawn_agent's agents, and rush's own tools served to each session (agtools.rs: in process, or `rush mcp-tools` over stdio); `rush spawn` (a headless session standing in for claude -p or codex exec) is the binary's | `internal/host`, cmd/rush's host commands |
 | `rush-draw`   | the thin drawing layer; the only crate that knows ratatui     | (bubbletea / ultraviolet)                  |
 | `rush-ui-base` | what every screen builds on: the model, the frame (places, routing, sheets, editing, the `Ext` hooks and slots the screens fill; "Screens"), the agent list, config, the workers, and the data the screens share (a session's connection as every screen reads it, `sess::ConnCore`; the hosts; the accounts' state and rush's store; the keymap in force; where new sessions start) | `internal/ui` |
-| `rush-ui-social` | the social group's screens: the feed and its graph, rooms, broadcasts, updates and reloading; depends on rush-ui-base only (what it asks of other screens goes through `Ext::calls` and `Act`); its tests that need the whole UI are rush-ui's `screens_tests/social` | `internal/ui` |
+| `rush-ui-social` | the social group's screens: the feed and its graph, updates and reloading; depends on rush-ui-base only (what it asks of other screens goes through `Ext::calls` and `Act`); its tests that need the whole UI are rush-ui's `screens_tests/social` | `internal/ui` |
 | `rush-ui`     | the screens under `screens/`, registered into a model (`new_model`); the entry points (`run`, `render`, `soak`); re-exports rush-ui-base's modules at their old paths | `internal/ui`                              |
 | `rush-ui-projects-machine` | the Projects place and the machine: projects, worktrees, folders, processes, clean-up, memory review and the machine's own care; depends on rush-ui-base only (slots and `Act` for the rest); its tests that need the whole UI are rush-ui's `screens_tests/projects_machine` | `internal/ui/projects*.go`, `machinecare.go`, `cleanup.go` |
 | `rush-ui-settings` | the Harnesses and Settings places: every settings page, the form they share and the sheets opened from them; reaches no other screen (slots and `Act` in rush-ui-base). New in the port on Settings › Updates: while a look runs every row says "checking…" (rush's keeping the newest version known), the Harnesses section says "checked 4m ago" after it; a view started on a newer rush than the last one ran (rush-state `ranversion.json`) says once as news "rush updated to v…: what's new in Settings › Updates", and the rush row (enter when there's nothing to install, n always) opens What's new, its releases' notes since the rush before, drawn as HelpSheet draws a setting's whole explanation | `internal/ui/settings*.go` |
 | `rush-ui-plugin-ui` | the plugin screens: plugin sheets, approvals, picks, the layout question, an agent's views beside its conversation, artifacts and the file editor; depends on rush-ui-base only (what it asks of session_core goes through `Ext::calls`, `Act` and its `PanelHost`, which session_core fills); its tests that need the whole UI are rush-ui's `screens_tests/plugin_ui` | `internal/ui` |
 | `rush-ui-accounts` | the account screens: each provider's look, accounts and their limits, what the next session starts as (#use, the New session and Start sheets), signing in, Getting started, #ask, the info sheet's tabs; depends on rush-ui-base and, by rank (settings < accounts, debt), rush-ui-settings; what it asks of other screens goes through `Ext::calls` and `Act`; its tests are rush-ui's `screens_tests/accounts` | `internal/ui` |
-| `rush-ui-session-cards` | the cards and sheets on a session: approvals, Claude's questions, limit and sign-in cards, /rewind, /fork, /compact, #slim, the message sheet, the quick ask, /btw, rooms on a session, handing over, pastes and pictures; depends on rush-ui-base and, by rank, plugin_ui, settings, accounts, projects_machine and social; reaches session_core only through `Ext::calls`, `Act` and its HOST fn table (`link`); its tests are rush-ui's `screens_tests/session_cards` | `internal/ui` |
+| `rush-ui-session-cards` | the cards and sheets on a session: approvals, Claude's questions, limit and sign-in cards, /rewind, /fork, /compact, #slim, the message sheet, the quick ask, /btw, handing over, pastes and pictures; depends on rush-ui-base and, by rank, plugin_ui, settings, accounts, projects_machine and social; reaches session_core only through `Ext::calls`, `Act` and its HOST fn table (`link`); its tests are rush-ui's `screens_tests/session_cards` | `internal/ui` |
 | `rush`        | the binary: same commands and flags as Go rush; registers the adapters | `cmd/rush`                                 |
 | `rush-ollama` | Ollama's models in Claude Code, Codex, Pi and Vibe: one `Local` per server (what each model reads, models found without loading one, context sizes), tuned per model, a local server started only when needed | `internal/adapters/ollama` |
 | `rush-copilot` | Copilot: the CLI run over ACP (rush-acp's `Agent`), its profile, gh's accounts, premium requests, the coding agent's sessions on GitHub and their logs | `internal/adapters/copilot` |
-| `rush-providers` | DeepSeek's dsh (run over ACP by rush-acp's `Agent`; its balance), and one provider's models in another's harness (DeepSeek and GLM in Claude Code; Anthropic, OpenAI, DeepSeek and GLM in Pi) | `internal/adapters/deepseek`, `cross` |
+| `rush-providers` | DeepSeek's dsh (run over ACP by rush-acp's `Agent`; its balance), and one provider's models in another's harness (DeepSeek and GLM in Claude Code; Anthropic, OpenAI, DeepSeek and GLM in Pi); a pair's transcript parts are its harness's, said in the pair's own profile, so a finished pair session's history is located and read back like the harness's own (Rust-only: Go said History No, "not for a provider in another's harness yet", and a done pair session's conversation left the list with its last turn). GLM's pairs are on its Coding Plan's endpoints: their key is the plan's, and they read its limits (rush's own) Apple's on-device model in Pi (`apple`, new in the port): rush starts `fm serve` on 127.0.0.1:1976 and runs Pi on it for chat only, tools off (fm returns tool calls as text), with a short system prompt and no contextWindow in models.json (Pi keeps 4,096 tokens spare, the model's whole window). | `internal/adapters/deepseek`, `cross` |
 | `rush-sys`, `rush-state`, `rush-events`, `rush-gh`, `rush-net`, `rush-keymap`, `rush-update`, `rush-harnessup` | wave A: the machine (processes, file watching), state, the events log, GitHub, the network, keys, updates, agent program updates | `internal/proc`, `fswait`, `state`, … |
 | `rush-update` | whether a newer rush is out (GitHub's latest release, asked once an hour and kept in `rust-update.json`; asked again at once when you press r on Settings › Updates) and installing it (brew, or the release's tar.gz); new in the port, what's new (notes.rs): the notes of the releases after one version up to another, by semver's order (a nightly before its release; the rolling `nightly` release's version read from its title), kept in `rust-notes.json` for an hour (five minutes for a version GitHub didn't have), GitHub's boilerplate left out (Full Changelog, New Contributors, the install lines, sha256s, the nightly's warning) and a merge's `merge: ` dropped, for the Updates page's sheet and the terminal (`rush update` prints at most 20 lines of what it skipped over, each release with its page; `rush changelog [version]` the running or named release's). The notes are what release.yml writes: main's first-parent subjects since the nightly before (else the last `v*` tag), for a release since the last `v*` tag, then GitHub's generated notes | `internal/update` |
-| `rush-watch`  | `rush watch pr`: waiting on a PR's checks for an agent (exit 0/1/2/3 as Go); a failed check's lines that say why (`log_errors`, keywords as Go; with config.json's `linetagPicks` on, `log_causes` in causes.rs, new in the port: [linetag](https://github.com/0xdeafcafe/linetag)'s hand-weighted net, usually 3–5 lines instead of about 11, falling back to the keywords where it recognises nothing); `rush watch run` (run.rs, new in the port): the same for a GitHub Actions run with no PR (a branch's or commit's newest run per workflow, or a run id), through the Actions REST API; a branch's runs cancelled with the branch at another commit end as cancelled, saying where the branch is and whether that commit has the one watched (GitHub's compare), so the agent decides whether to wait on it; the gh answers every watcher shares (ETag, flock, `watch/gh`) and the rate limit every watcher sees (`watch/gh/ratelimit.json`: each answer's X-RateLimit-Remaining and Reset, so all slow down together as it runs low, and once it's spent or GitHub says slow down, the time nobody asks before: Retry-After, else the reset, else 1 min, at most 1 h); a watch's live record (`watch/live/<task>.json`, kept by a pr or run watch run as a background task; Rust adds `what`, a run watch's runs, and `expectEnd`: when what it waits on should be done, from the median of its workflows' last 10 successful runs (eta.rs), asked once for the runs it waits on and shared for an hour); the hook that turns polling (`gh pr checks --watch`, `gh run watch`, sleep loops) into them | `internal/watch`, `cmd/rush/watch.go` |
+| `rush-watch`  | `rush watch pr`: waiting on a PR's checks for an agent (exit 0/1/2/3 as Go); a failed check's lines that say why (`log_errors`, keywords as Go; with config.json's `linetagPicks` on, `log_causes` in causes.rs, new in the port: [linetag](https://github.com/0xdeafcafe/linetag)'s hand-weighted net, usually 3–5 lines instead of about 11, falling back to the keywords where it recognises nothing); `rush watch run` (run.rs, new in the port): the same for a GitHub Actions run with no PR (a branch's or commit's newest run per workflow, or a run id), through the Actions REST API; a branch's runs cancelled with the branch at another commit end as cancelled, saying where the branch is and whether that commit has the one watched (GitHub's compare), so the agent decides whether to wait on it; the gh answers every watcher shares (ETag, flock, `watch/gh`) and the rate limit every watcher sees (`watch/gh/ratelimit.json`: each answer's X-RateLimit-Remaining and Reset, so all slow down together as it runs low (Rust-only: `interval` asks half as often under 2500 left and a quarter as often under 1000, before Go's floors of 2 min under 500 and 5 min under 100; and a run still going has its jobs asked for at most every 45 s, `JOBS_FRESH`, as they were half of what a run watch spent), and once it's spent or GitHub says slow down, the time nobody asks before: Retry-After, else the reset, else `gh api rate_limit`'s, else a backoff of 1, 2, 4, 8 then 10 min (`strikes` in the same file), at most 1 h; limit.rs, new in the port: a spent limit is recognised however GitHub says it, REST's 403 or 429 with X-RateLimit-Remaining 0, Retry-After, a secondary limit, or GraphQL's "API rate limit already exceeded" that gh prints with no HTTP status, and a watch, `pr` or `run`, or the resolving of its branch or PR before it starts (`Patience`), waits it out instead of ending 3: one line, `GitHub's rate limit is spent; waiting until 14:32 (resets in 6m)`, then it carries on; the wait isn't taken out of `--timeout`, but a reset after it ends 2 (timed out) saying so; every waiter reads the same file, so none asks while it's spent, and its live record says `limited`; the clock and gh's answers are injected in the tests, nothing sleeps; exit 3 stays for closed, cancelled, not found and sign-in); a watch's live record (`watch/live/<task>.json`, kept by a pr or run watch run as a background task; Rust adds `what`, a run watch's runs, and `expectEnd`: when what it waits on should be done, from the median of its workflows' last 10 successful runs (eta.rs), asked once for the runs it waits on and shared for an hour); the hook that turns polling (`gh pr checks --watch`, `gh run watch`, sleep loops) into them | `internal/watch`, `cmd/rush/watch.go` |
 | `rush-prdrive`| `rush pr`: what's left before merge in order, trusted reviewers, reply/resolve guards, the detached follower that wakes a session only with news | `internal/prdrive`, `cmd/rush/pr.go`, `prfollow.go` |
 | `rush-remind` | reminders agents set: a file each under rush's folder, a detached waiter (`rush remind run`) that sleeps until due and sends it through the session's host, waking it; `when` read as a wait, a time of day or a date | `internal/remind`, `cmd/rush/remind.go` |
 | `rush-memory` | rush's side of an agent's memory notes: a note drafted from a few words by a cheap model the caller hands in, which notes are worth a look, those kept as they are (`memory-kept.json`), `rush memory add`'s flags, and `Keeper`, the agent's side of writing and tidying them: rush-claude's `keeper::NoteKeeper`, which the binary registers for the UI (`memreview::register_keeper`) and `rush memory` (in the binary) uses through the adapter's MemoryKeeper | `internal/memory`, `cmd/rush/memory.go` |
-| `rush-remote` | `rush serve`: the HTTP server in front of this machine's session hosts (web app, devices, pairing, push, a hub's peers, attach), what puts it in reach (Tailscale, Cloudflare), and its SSH (rush itself per paired key, kept 30 min after a drop): the transport is its own (sshwire.rs: curve25519, ed25519 host key, chacha20-poly1305 and AES-GCM, strict kex, re-keying) on ring, tested against this Mac's OpenSSH on loopback | `internal/remote`, `cmd/rush/serve.go` |
+| `rush-remote` | `rush serve`: the HTTP server in front of this machine's session hosts (web app, devices, pairing, push, a hub's peers, attach), what puts it in reach (Tailscale, Cloudflare), and its SSH (rush itself per paired key, kept 30 min after a drop): the transport is its own (sshwire.rs: curve25519, ed25519 host key, chacha20-poly1305 and AES-GCM, strict kex, re-keying) on ring, tested against this Mac's OpenSSH on loopback. The web app is rich, all client-side over the same API (new in the port): history pages back as you scroll (a byte cursor through the adapter's HistoryWindow, a count cursor where there is none), the conversation draws calls, todos and thinking as the TUI does, a session carries tabs (its subagents with their own conversations, its shells and background tasks, its changes, an overview read from its transcript), and a fleet screen spans the hub's peers' sessions beside rush-room's feed (chirps, replies, resolving; the feed itself is rush-room's board) | `internal/remote`, `cmd/rush/serve.go` |
 | `rush-testenv` | tests only: every test process in a throwaway home (see "Tests never reach the real home") | — |
 | `rush-efficiency` | where tokens go: transcripts read into hourly figures on threads of its own (a Store, its cache Go's), the savers and what they changed, findings, and the advisor's record, digest, briefs and passes (a model's call behind `advisor::Ask`) | `internal/efficiency`, `internal/advisor`, `adapters/claude/efficiency.go` |
 
@@ -234,7 +243,16 @@ Claude, fleet, the other adapters) builds on these.
   so the terminal opens it on cmd+click; as Go's renderer, not where its
   colour profile would be NoTTY (off a terminal, TERM unset or dumb,
   unless CLICOLOR_FORCE). `Headless::ansi` (`--render`) writes them too,
-  as Go prints its view's escapes.
+  as Go prints its view's escapes. A link of rush's own scheme
+  (`rush:agent/…`, `rush:message/…`, `rush:shell/…`; `Link::is_own`) is
+  read back for a click like any other but never written (Rust-only: Go
+  wrote them): no terminal can open one, and a terminal with a menu for
+  every link (Terminal Decline) answered a click on it with Open and
+  Copy. A right click on one does nothing, as on a picture. Going in,
+  rush sets private mode 5387 (Terminal Decline's, ignored elsewhere):
+  it has menus of its own for the links it shows, so a right click on
+  one comes to rush there too, as in every other terminal, and the menu
+  that opens is rush's everywhere (Rust-only).
 - **Widths** (Rust-only). Text is laid out a grapheme at a time, at
   the cells the canvas draws it in: `rush_core::text::grapheme_width`
   and `graphemes` are the one measure, used by rush-draw's canvas, the
@@ -324,7 +342,17 @@ Claude, fleet, the other adapters) builds on these.
   `spawns::hosted_end`: ✗ failed on an error, ⏹ stopped when its host
   was lost, else ✓ done), as a Claude subagent's does. A sibling
   start_agent started (`Spawned::beside`) is never a run of the caller's,
-  and a start_agent call has no window to claim one. One name for a
+  and a start_agent call has no window to claim one. Started beside
+  is so whatever else its Meta says (`rush_core::agent::subagent_of`):
+  `rush session start --meta startedFrom=…` from a session's shell no
+  longer adds spawnedBy, and one that has both (started before that) is
+  still a row of its own, the fleet dropping a link an older reading made
+  (`Loader::unlink`), its `?` and what it asks on its own row. What it
+  asks is a card in the caller's conversation too, as its runs' asks
+  are, and so is what a hosted run no step's window holds asks
+  (`Runs::askers`, kept only for their asks: not runs, nothing to open
+  but the session itself, which "Open it" does); before, both were
+  dropped, and a run folded into its parent's row asked from nowhere. One name for a
   child everywhere it's told of (`rush_core::agent::sub_name`: "Codex ·
   fix the flaky test"). A folded run's row under its parent says it
   waits on you (●) or, a minute after, how it ended, not a spinner
@@ -334,7 +362,9 @@ Claude, fleet, the other adapters) builds on these.
   padding: rows stay 1280 B); the menu bar's notification for it opens
   the parent, its buttons answering the child on the child's host
   (`Agent::sub_asker()`, the parent's subagent tile marked `asking`;
-  the wait's and op's `via`). docs/subagents.md has it whole.
+  the wait's and op's `via`). Decisions a child ended on are its
+  parent's, never folded up; a child's usage limit carries on at the
+  reset rather than asking. docs/subagents.md has it whole.
 - **A host's lines in a burst.** A session streaming big tool results
   makes tens of thousands of lines a second. Each end of a host's socket
   asks for 4 MiB (rush-host `sys::widen`; macOS gives 8 KiB, so the
@@ -479,6 +509,13 @@ Claude, fleet, the other adapters) builds on these.
   `usage::backoff` (5, 10, 20, 40, then 60 minutes) before asking
   again, where Go asked every 5 minutes from each. A read has Go's
   30-second deadline (`usage::Deadline`; requests ask `usage::within`).
+  Codex's credits (bought for use past the plan) are kept on the
+  reading as `Quota::credits`, balance and all ("65,988 credits"),
+  Rust-only; a reading that doesn't say keeps the last one's
+  (`usage::record`). Credits on hand are room (`Quota::room`): a tier
+  still picks the account, auto-switch doesn't count it out (it moves
+  to an account with plan room when there is one), and its meter says
+  "credits" in yellow rather than "out".
   A claude process whose environment the kernel won't give (another
   user's, or one exited and not yet reaped) runs on no folder, where Go
   counted it as in use on every folder: that kept an idle login's
@@ -547,6 +584,22 @@ Claude, fleet, the other adapters) builds on these.
   `tool_response` is a string and it can't replace a tool's output, so
   the context guard doesn't squeeze there. All tried with codex-cli
   0.169.0 and throwaway CODEX_HOMEs.
+- **Kept sign-ins are kept fresh (Rust-only).** Codex refreshes the
+  sign-in in its home once it's eight days old, but one rush keeps in
+  the vault for an account not in use is never used, so its refresh
+  token lapsed and switching to it said to sign in again.
+  `Accounts::keep_fresh` (default: nothing) refreshes it. The periodic
+  limits read (rush-ui-bars `fetch::read_again`) calls it for each kept
+  account, in the rush that leads only (`lead::renews`, as Claude's
+  logins). Codex's (`fresh.rs`) refreshes a sign-in last refreshed a
+  week or more ago the way Codex does (auth.openai.com/oauth/token,
+  client `app_EMoam…`), under the vault's lock. It leaves the account
+  alone while any Codex home is signed in as it, or while a home's
+  sign-in is in the keyring or unreadable, because a refresh of rush's
+  copy would revoke the one in use. A refused refresh token isn't sent
+  again, and a failed try waits an hour. Each try is logged as
+  `signin-renewed`, with why "kept unused for a week". Claude's logins
+  needed no such pass: each reading refreshes an expired one.
 - **Shared types.** `SubagentStats` is `rush_core::agent`'s (the adapter
   module re-exports it). Processes are read by `rush_sys::proc` (a table
   with `snapshot`, filled only for the trees asked; `Sampler` for one
@@ -594,6 +647,53 @@ Claude, fleet, the other adapters) builds on these.
   (`find_scratch`, `clear_scratch`); `Reaper` for what agents leave
   running; `next_login` and `chain`. Claude's subagent runs are read by
   rush-claude's `subruns::SubagentRuns`, its `RunFollower::subagent_runs`.
+  The transcripts are read one after another (the session's, then its
+  runs'), so a run's end told after its background launch by their
+  times is its end whatever order they were read in, and an end seen
+  again counts as late as it's last seen (Rust-only: a run another run
+  started, its end in the session's transcript and its launch in that
+  run's, stayed running for a day).
+- **Honest sizes** (Rust-only, lane F of the disk engine). `disk_space`
+  (and `disk_space_background`) returns a `Space`: `on_disk`, each file
+  counted once by (device, inode) however many of its hard links the one
+  measurement meets, and `freeable`, the files whose every link was met
+  (so a file kache's store also links frees nothing, and cargo's own
+  deps/ ↔ debug/ links free in full). `disk_usage` is its `on_disk`.
+  getattrlistbulk asks for each entry's device, inode and link count too;
+  the stat walk elsewhere reads the same from lstat. A heavy folder's
+  kept total (`node_modules`, `target`, now also `<name>-target`) is a
+  `Space` measured on its own, so a link from inside one to outside it
+  is counted on both sides; nothing rush measures links that way.
+  A worktree's `size` is its folder plus the cargo targets built for it
+  outside it (`built.rs` `tie_targets`, run by the Projects scan before
+  it measures): sessions build with CARGO_TARGET_DIR into their scratch
+  (<root>/<project>/<session>/<name>-target, under each of `temp_roots`:
+  the real /tmp's for new sessions, ~/.config/rush/tmp for older ones),
+  2–49 GB each, where its own
+  folder is 50–230 MB. A target goes to one worktree at most, by the
+  first of: processes working in exactly one worktree name it in
+  CARGO_TARGET_DIR (and none elsewhere among those read); the session
+  whose scratch holds it works in that worktree alone; its newest cargo
+  dep-info (deps/*.d) naming one of the session's worktrees (any, for a
+  session working in none rush knows), at most 4,000 files read and the
+  answer kept while the deps folders are unchanged; its name as a
+  dash-separated part of exactly one of the session's worktrees'. Else
+  it's tied to none. Removing a worktree (`remove_worktree`,
+  `tidy_worktree`) removes its targets after git removes the folder:
+  only cargo targets (CACHEDIR.TAG and .rustc_info.json) in a temp
+  folder, each only when no process works in it or names it in its
+  arguments or environment; a `worktree-targets-removed` event says
+  which went and which stayed. `Worktree::frees` (its `freeable`, or its
+  size when unmeasured) is what Projects' summary, Clean up's ticked
+  total and rows, the remove confirmation and its "freed" use; the SIZE
+  columns stay `size`, and a worktree that can go says "can go · frees
+  3.9G" when a twentieth or more of it stays. Measured 2026-11-19 on
+  h2recomp's worktrees: h1-hud3 0.08 G → 2.36 G with hud3-target,
+  sky-depth 0.08 → 3.88 (sky-target), h1-veh-phys 0.08 → 2.80
+  (lane-target), h1-bipd-colour 0.08 → 0.71 (colour-target), each tied
+  by its dep-info; a 36 G coord-target names only worktrees since
+  removed and stays untied. h2recomp's own target: 15.04 G summed, 14.82
+  G with links once, all of it freeable.
 
 Measured (`RUSH_REAL=1 cargo bench -p rush-fleet --bench load` against
 `RUSH_REAL=1 go test -bench Real ./internal/fleet`, 2026-10-29, M1 Max,
@@ -697,7 +797,8 @@ on every frame. Go retains about 22 MiB for the same.
    it in draws little; then what's added as it grows
    (`fswait::follow_grows`). A transcript in the form Claude Code writes
    (`reading::Transcript`, every adapter whose `claude_transcripts` says
-   so) and another agent's history as its adapter reads it back
+   so: Claude Code, and another provider run in it, such as GLM, DeepSeek
+   or Ollama) and another agent's history as its adapter reads it back
    (`reading::History`: its `TailReader` for the end, its follower or
    reader for the whole) are the two forms read; an adapter that can't
    read its end alone (Gemini, whose log rewinds; Copilot's remote log)
@@ -768,7 +869,7 @@ otherwise share the default class with every compiler an agent starts,
 and with ten builds going a frame waited 250 ms to 3 s for CPU
 (stalls.log, load 160 on 10 cores). A program takes on the class of the
 thread that starts it, so what rush starts to keep running (hosts, the
-plugin broker, reminders, ollama, rooms, prdrive, pushlater, the sshd
+plugin broker, reminders, ollama, prdrive, pushlater, the sshd
 shell) goes back to the default in its pre_exec (`rush_sys::qos::plain`).
 
 4. **netwatch** (rush-net): whether the API can be reached. It checks
@@ -1063,13 +1164,22 @@ retried or running in the background, no start or stop under way), then:
    agent up says why. Either way the host stays where it is.
 2. holds its agent through the Conn's `Upgrader::pass`: the adapter writes
    what's queued for the agent, stops writing, and stops its reader
-   between two reads (Claude's reader polls its stdout and a wake pipe), so
-   nothing the agent says is lost: what was read of a line so far is
-   handed on as `unread`. It refuses while the agent waits on an answer.
+   between two reads (Claude's reader, and Codex's on its app-server, poll
+   stdout and a wake pipe), so nothing the agent says is lost: what was
+   read of a line so far is handed on as `unread`. It refuses while the
+   agent waits on an answer. Codex's also refuses mid-turn, while a
+   subagent or command of its runs, or while a request of rush's waits on
+   the app-server's answer (it waits up to 5s for those): nothing is in
+   flight, so the next build's request ids, going on from the last one
+   used, never meet an answer meant for the old.
 3. writes `sessions/<id>/upgrade.json` (0600): its info, the replay ring,
    the session's commands and context lines, its listener's fd, and the
    agent's `Upgrade` (pid, fds by name, unread, the adapter's own state:
-   for Claude its session id, sign-in, account and control request count).
+   for Claude its session id, sign-in, account and control request count;
+   for Codex its thread, the last turn to end, model, account and version,
+   what the next turn applies (model, effort, mode), its sandbox's
+   writable roots, the threads it spawned and the calls that spawned them,
+   and the last request id).
 4. clears close-on-exec on the listener and the agent's fds (stdin,
    stdout, stderr, and the pgguard's pipe: closed, the guard would end the
    agent's group) and execs `rush host adopt <id> <state>` with the lock
@@ -1091,13 +1201,21 @@ is taken over too (`pgguard::adopt`), and the agent is reaped by pid
 If the exec fails, the fds go back to close-on-exec, the state file is
 removed, the adapter is told to `keep` (its reader and writer carry on)
 and `Info.upgrade` says `failed: why`. Nothing is ever stopped to move.
+An agent busy a moment as it's passed (`adapter::Busy`: Claude Code
+awaiting the reply to one of rush's control requests, or asking as it's
+paused) isn't a failure: the move stays due and is tried again every
+`UPGRADE_AGAIN` (2 s), up to `UPGRADE_TRIES` (30), each an `upgrade-busy`
+event (Rust-only: a busy orchestrator's rehost once failed on the first
+such moment and left it on its old rush).
 
 What survives: the agent process and its pipes, the conversation, the
 replay, queue/hold/away/decisions state, costs, the turn count. What
 doesn't: a client's open connection (it redials), timers (idle sleep and
 away are armed again; the rest only run mid-turn), a caffeinate held while
-away (started again). Adapters: only Claude Code's (`rush-claude`
-conn.rs `Upgrader` and `Adopter`) today; a host on any other agent has
+away (started again). Adapters: Claude Code's (`rush-claude` conn.rs
+`Upgrader` and `Adopter`) and Codex's (`rush-codex` conn.rs, the reader
+held in rpc.rs; its app-server is told nothing: no initialize, no
+thread/resume); a host on any other agent (ollama-codex included) has
 `Info.upgrades` false and stays on its build, as does a remote host or one
 from before this.
 
@@ -1110,6 +1228,20 @@ mid-turn ones too, which move once their turn ends; hosts that can't
 move are counted and said, never restarted. A row whose host's
 `exe` is older than the installed rush shows a faint `old` (`old build`
 in full) beside its badge.
+
+You can also ask it for one session, stale or not: `u` in the close
+question (restart rush, keep the agent running), `#rehost`, and
+`rush session rehost <id>`. `upgrade::ask_tree` asks the session and
+every session it spawned, theirs too (`Meta spawnedBy`, walked a
+generation at a time, each once; sessions started beside it with
+`startedFrom` are left out, as they have rows of their own), sending each
+movable one the `upgrade` op. Each moves once it's between turns, as
+above, onto the installed rush even when it's the build it already runs:
+rush restarts under the agent, which keeps its pid, pipes and
+conversation. One that can't move (another machine's, stopped, asleep,
+an adapter without `Adopter`, or a stand-in's host with an owner) is left
+where it is and said with why (`upgrade::why_not`). Each ask is logged
+as `rehost-asked` (by, root, and whether it was between turns).
 
 Restarting an agent restarts its host too (`client::restart_agent`): the
 agent is going down anyway, so there is no old host worth keeping. Every
@@ -1195,9 +1327,102 @@ not by reading transcripts or polling `list`:
 
 ## Sessions' scratch folders
 
-Each session's scratch is `tmp/<project-slug>/<id>` in rush's folder
-(rush-host's `tmp.rs`, Go's tmp.go), linked from `sessions/<id>/tmp`.
-Beyond Go:
+Each session's scratch is `<root>/<project-slug>/<id>` (rush-host's
+`tmp.rs`, Go's tmp.go), linked from `sessions/<id>/tmp`. Go had one root,
+`tmp/` in rush's folder. Beyond Go:
+
+- There are two roots, and `rush_state::scratch_roots()` lists both, new
+  first: everything that cleans, trims or measures scratch asks it
+  (rush-host's `is_temp`/`is_temp_dir`, rush-fleet's `temp_roots`,
+  `orphans.rs`, `left.rs`, rush-bundled's clean, the Projects view's
+  `empty_scratch`, rush-ui-base's `is_temp`). New sessions' scratch goes
+  in `rush/` in the system's tmp, by its real path (`/private/tmp/rush`
+  on macOS, so a path a process reports compares equal). The system
+  empties it: macOS clears `/private/tmp` at boot, and
+  `/usr/libexec/tmp_cleaner` (launchd's `com.apple.tmp_cleaner`, daily at
+  midnight) deletes files there whose atime, mtime and ctime are all over
+  3 days old, then empty folders over 3 days old; Linux's systemd-tmpfiles
+  ages `/tmp` out after 10 days by default. Scratch no longer piles up in
+  rush's folder.
+- `/tmp` is everyone's, so `rush_state::make_scratch_root` makes
+  `/tmp/rush` owner-only (0700), closes one of the user's own that others
+  can reach, and refuses a link, a file or a folder another user owns:
+  then new sessions' scratch goes in `tmp/` in rush's folder as before.
+  A session's folder in it is made owner-only too.
+- A session started before scratch moved keeps its folder under
+  `tmp/` in rush's folder until it's done (`place_temp` keeps any folder
+  that's there in either root), and what's there is cleaned by the same
+  rules; one whose folder was cleaned away gets a new one in /tmp. A
+  session resumed after a reboot has its folder made again in /tmp, at
+  the same path. A running session's folder the system cleared is made
+  again by the host's 10-minute look (`tmp::remake_temp`, from
+  `trim_due`), since its agent's TMPDIR still names it.
+- Clean up's "/tmp" row (rush-fleet `scratch_entries`) leaves out rush's
+  root there: its sessions' folders go with them.
+- The scratch volume (macOS, opt-in on Settings › Disk, rush-fleet's
+  `disk/volume.rs`): an APFS volume `rush-scratch` in the startup disk's
+  container, sharing its space (no quota, no reserve), mounted at
+  `/Volumes/rush-scratch`, with no FSEvents log (`.fseventsd/no_log`),
+  Spotlight off (`mdutil -i off`) and out of Time Machine (`tmutil
+  addexclusion -p`). Why: builds write and delete hundreds of thousands
+  of files an hour in $TMPDIR, and fseventsd logs each (10 GB resident
+  after 28 days, at 60–100% CPU, on one Mac). It's the first of
+  `scratch_roots()` (`<mount>/rush`), always on macOS, so a session's
+  folder there reads as scratch even while it's unmounted; no test sees
+  the real one (`volume_mount` is None in a test unless
+  `set_thread_volume` gives a stand-in). New sessions' scratch goes in
+  `<mount>/rush/<slug>/<id>` when `ready_volume_root` says so
+  (`volume_ready`, pure: statfs says an APFS volume is mounted right
+  there, owners honoured, and `rush/` is a real folder the user owns,
+  0700), else /tmp as before (`pick_scratch_root`); `make` refuses a
+  folder under the mount while it isn't ready, so nothing is made in
+  /Volumes. Running sessions keep theirs (`place_temp` keeps an existing
+  folder in any root). The name has no space: a TMPDIR with one breaks
+  every script that leaves "$TMPDIR" unquoted.
+- What holds across a reboot: all three are kept on the volume or by
+  path, not in memory. fseventsd reads `.fseventsd/no_log` each time it
+  mounts a volume (so the script remounts once after writing it);
+  `mdutil -i off` is kept in the volume's own `.Spotlight-V100` store;
+  `tmutil addexclusion -p` in Time Machine's preferences; owners in
+  `/var/db/volinfo.database` by the volume's UUID. Not yet seen on a
+  real reboot: Settings › Disk reads no_log and `mdutil -s` back every
+  time it shows, so one that didn't hold shows in yellow.
+- It follows FileVault: with `fdesetup status` on, it's made encrypted.
+  Rush makes a random passphrase (32 bytes of /dev/urandom, hex), keeps
+  it in the login keychain first (service `rush-scratch-volume`, account
+  `rush-scratch`, through `security -i` reading the command on stdin, so
+  it's in no process's arguments), writes it to an owner-only
+  `scratch-volume.pass` in rush's folder, and the admin script reads it
+  on diskutil's stdin (`addVolume … -stdinpassphrase < "$p"`; the remount
+  unlocks from it if it comes back locked) and removes the file on any
+  exit (`trap`); rush removes it again after. If making fails and no
+  volume of its name is there, the keychain item goes. It's never logged
+  or drawn. macOS doesn't unlock such a volume after a restart: it does
+  only with a password it saved itself through its own prompt, in its
+  own keychain format. So the rush that leads unlocks it
+  (`diskutil apfs unlockVolume <dev> -stdinpassphrase`, the passphrase
+  from `security find-generic-password -w`, no admin), from
+  `diskauto::watch_volume` with its first disk reading and every 10
+  minutes (`UNLOCK_EVERY`; statfs only while it's mounted). The device
+  is found by name in `diskutil apfs list` (`find_volume`: the volume,
+  whether it's encrypted, whether locked). Until it's unlocked, it isn't
+  mounted, `ready_volume_root` says no, and new sessions' scratch goes in
+  /tmp/rush. A failure to unlock is said once and logged
+  (`scratch-volume`, did unlocked). FileVault off: made plain, as
+  before. Removing it (a locked one too: the remove script takes "Not
+  Mounted" as well as its mount point) removes the keychain item.
+- Reboots and tmp_cleaner don't empty the volume. What does, by path
+  through `scratch_roots()`: done work's clean-up (a done session's
+  scratch after "Clean up done work after"), the quiet clean (done
+  sessions' scratch untouched 3 days, stopped ones' 14, what no session
+  owns 3; daily while you're away, off with "Clean up done work after"
+  off), the disk engine's cargo rules (`temp_roots`), the nearly-full
+  clean, trimming a running session's temp (under 20G), and Clean up.
+  What tmp_cleaner did that nothing here does: age out a running
+  session's untouched files above 20G free.
+- Free space: the volume shares the container, so statfs on it says the
+  container's free and size as the Data volume does; the levels (HOME's
+  statfs) and trim's `disk_low` (TMPDIR's) agree.
 
 - The agent is given it ending in "/" (`TMPDIR`, and Claude Code's `TMP`,
   `TEMP`, `CLAUDE_CODE_TMPDIR`), as macOS's own TMPDIR does
@@ -1299,8 +1524,9 @@ deleted as it went. Here it never deletes on its own:
   Blocked (loader.rs, as any session's decisions): it sits under Needs
   you, and the watch (`finished_care`) counts only Done as its end, so the
   plan isn't taken for it; while it waits nothing more is offered.
-- The sheet, the cleanup plugin's description and Settings › Disk and
-  memory say it proposes a list for you to approve.
+- The sheet, the cleanup plugin's description and Settings › Disk's
+  "Offer a cleanup when disk is under" say it proposes a list for you to
+  approve.
 - The sheet's first choice is Clean up now (`CareChoice::CleanUp`, `c`):
   rush's own list by its rules, no agent and no plugin needed. It opens
   Clean up, which beyond worktrees and scratch measures, off the UI once
@@ -1315,7 +1541,9 @@ deleted as it went. Here it never deletes on its own:
     ~/Library/Caches/rush/terraform-plugins (terraform init fetches it
     again); only once untouched for a while (`idle`, `decide`):
     ~/.cache/prisma 30 days, ~/.cache/uv an hour (running sessions write
-    to it), each ~/.nx/<hex hash> 7 days (`each`); and Go's module cache
+    to it), each ~/.nx/<hex hash> 7 days (`each`), and logs nothing
+    reads again 7 days: ~/.langwatch/portless/logs (9G on one machine) and
+    ~/.kanban-code/logs (one 9G log); and Go's module cache
     (`go_mod_cache`: GOMODCACHE, GOPATH's, ~/go/pkg/mod), cleared by `go
     clean -modcache` and never removed by hand (`How::GoClean`: its files
     are read-only). Learned rules are only ever a folder directly in
@@ -1328,11 +1556,111 @@ deleted as it went. Here it never deletes on its own:
     outside node_modules, sat untouched for a day (`WT_IDLE`,
     `newest_outside`) and no process works in it (`process_cwds`: every
     process's cwd, `rush_sys::proc::cwd`);
+  - the build caches of each session between turns, or stopped and not
+    done (`between_sessions`, `rush_fleet::Between`): in its own linked
+    worktree (one no session in a turn shares) as above, and at the top of
+    its $TMPDIRs (`temp_caches_in`); a folder anywhere there with a
+    CACHEDIR.TAG carrying the signature is one too (`cache_tagged`:
+    cargo's target folders wherever CARGO_TARGET_DIR put them, a venv).
+    Ticked unless a process other than the session's own (its pid and
+    what's under it, `process_cwds_but`) works there, with no idle wait
+    (`between_cache`); kept at removal if the session is in a turn by then
+    (`CacheFound::session`). Why: on a machine down to 7G free, about 60G
+    sat in open sessions' target folders, and Clean up offered 300M: an
+    open session marks its worktree in use, its own process sits in it,
+    and $TMPDIRs weren't surveyed.
+  The rust-clean plugin lists every sccache cache (`kits.rs`
+  `sccache_dirs`, Rust-only): sccache's own, a project's SCCACHE_DIR in
+  `.cargo/config.toml`'s [env] or a `.env`/`.envrc` from a session's
+  folder up to its repository's top, and any folder in ~/Library/Caches or
+  ~/.cache named for sccache (one agents pass per command, which nothing
+  on disk says: h2recomp's 18G was that).
+  rust-clean also lists the targets sessions build into under rush's
+  scratch roots with CARGO_TARGET_DIR (`<root>/<project>/<session>/<name>-target`,
+  13-22G each). None of the clean-ups cleans on its own any more: their
+  auto mode (git-clean's worktrees, rust-clean's targets, artifacts and
+  kache's store, each behind an "auto-clean" setting, every 15 minutes
+  under 50G and every 3 under 20G) is the disk engine's built-in rules
+  now (below), run by rush, not a plugin. Each kit answers
+  `disk.candidates` instead (`clean/mod.rs` `candidates`): every folder it
+  measured that has a kind and isn't one the engine finds itself (a
+  built-in cache-dir rule's folder, `engine_finds`; targets and worktrees
+  carry no kind), with its size on disk (each file once), what it would
+  free (files with one link) and when anything in it last changed (one
+  walk, `sizes`; a kit's own measures walk at rush-fleet's background pace,
+  `paced`, on a background-class thread: a session coming in measures
+  only the folders not sized yet, everything again every 15 minutes and
+  after a clean; walking the pnpm store and every idle worktree's
+  node_modules again on each new session kept js-clean at 50–100% of a
+  core all day), and for node_modules its worktree and a session seen
+  there; whether anything uses it is left unknown, as the engine asks
+  right before a removal. The kinds (`kits.rs` `KIND_*`): go-clean's
+  `go.build-cache` (GOCACHE, when not the engine's folder),
+  `go.gopls-cache`, `go.golangci-lint-cache`; rust-clean's
+  `rust.registry-cache`, `rust.registry-src`, `rust.git-deps`,
+  `rust.sccache` (each sccache cache), `rust.shared-target`
+  (CARGO_TARGET_DIR); js-clean's `js.pnpm-store`, `js.npm-cache`,
+  `js.yarn-cache`, `js.bun-cache`, `js.node-modules` (in a linked
+  worktree no session is working in); git-clean has none (its worktrees
+  are the engine's). No built-in rule acts on them: none was cleaned on
+  its own before, so a plugin-candidate rule for one is a proposal's.
+  `cleanup.report` stays, for the cleanup agent. A row picked in a kit's
+  list whose clean is a removal goes through the engine's `disk::apply`
+  (`removed`, `engine_removed`): a target or folder with `How::Remove`,
+  a worktree no longer needed with `How::RemoveWorktree` after `reap`
+  looks again; apply asks `in_use` right before and goes only on no,
+  through `sweep::remove_tree` (NEVER_TOUCH refused) or git worktree
+  remove unforced. Rows that run a tool (go clean -cache, pnpm store
+  prune, git gc, deleting merged branches) still run it.
+  The clean-ups run as you
+  (`as_the_user`): the broker gives a plugin its data folder for HOME and
+  `/usr/bin:/bin` for PATH, and beta.29's auto mode did nothing all night
+  because of it (kache not found in `~/.cargo/bin`, and `lsof`, in
+  `/usr/sbin`, couldn't run, which `in_use` takes as yes); HOME is the
+  account's from the password file, PATH gets sbin and the tool folders,
+  and lsof and ps are run by path.
+  Why: the machine hit 100% disk twice in a day from agents' builds; the
+  history of the targets, artifacts and superseded-builds rules is under
+  the disk engine below.
   - last, the commands every run ends with (`end_commands`, group "Run
-    last, once"): pnpm store prune when pnpm is there, then `docker image
-    prune -f` and `docker builder prune -f` when docker is; under colima
-    (~/.colima) the row says the space comes back only once its VM trims
-    its disk.
+    last, once"): pnpm store prune when pnpm is there, then, when docker
+    is, `docker image prune -f`, `docker image prune -a -f --filter
+    until=168h` (images no container uses, made over a week ago), `docker
+    builder prune -f` and `docker volume prune -f` (volumes with no name
+    no container uses: docker's default since 23 leaves named ones); under
+    colima (~/.colima, and its command there) `colima ssh -- sudo fstrim
+    -a` last, which is what gives the VM's freed space back to macOS. On
+    one machine colima's disk was 75G and full inside, 45G of it volumes
+    no container used, while the prunes alone gave macOS nothing back.
+    The volume prune is the one that loses data only you can call
+    unwanted (`asks_you`): ticked in Clean up, never run by the dire
+    clean. The rows are sized (`size_commands`, shown "~15.1G", at most
+    what's freed): docker's by `docker system df`'s reclaimable per kind
+    (`docker_reclaim`, 20s, else "docker didn't answer"), the trim by
+    colima's disk file beyond what's used inside (`colima_disk`: the
+    file's blocks against `colima ssh -- df -k /var/lib/docker`); under 5%
+    or 2G left inside, the rows say so: docker hangs then.
+  - where the disk goes, without an agent (rush-fleet's `diskmap.rs`): one
+    walk of home (`map_home`), never into a git checkout, what rush never
+    touches, your own folders (Documents, Desktop, Downloads, Movies,
+    Music, Pictures), the Trash, or Library but its Caches and Logs;
+    ~/.colima counted as its VM disk files take on macOS, not walked. Kept
+    in rush's cache (`diskmap.json`) for `MAP_FOR` (6h) and walked afresh
+    after, off the UI, since a whole walk took minutes. Clean up's top says
+    the disk's free space, what's ticked and found, and the five biggest
+    places (home's tops and the worktrees), and how long ago home was
+    walked (`where_words`). From the same walk, "Big and untouched for a
+    month: no rule names these yet": each folder 1G or more (`BIG`), two
+    or more below home, untouched for `UNTOUCHED` (30 days), that no rule
+    names, holds or is in, outermost only, at most 12, with a guess at
+    what it is by its name (`classify`: logs, a cache, scratch). Never
+    ticked and can't be; r makes it a rule (`make_rule`, kept in the disk
+    engine's rules, on, as a `cache-dir` rule at both levels, 30 days
+    idle: you said yes by making it): a rule you make may be
+    anywhere `may_be_yours` allows (two or more below home, outside all
+    the walk never enters and rush's own folders, never in a git checkout
+    as made), and goes only once untouched for its days, checked again at
+    removal; the row then joins the caches, ticked.
   Each worktree row says its group and why (`rush_fleet::Triage`,
   `triage.rs`), from its uncommitted files (noise told from work: a lone
   .claude/settings.local.json, a lockfile; `noise`), its pull request as
@@ -1370,21 +1698,31 @@ deleted as it went. Here it never deletes on its own:
   commands rush runs, and the biggest of what rush never touches, which
   the agent may only list. Starting one measures the survey beside the
   worktree scan and the plugins' reports.
-- Learning: when Clean up opens, each cleanup session's
-  `cleanup-plan.tsv` is read, and each line marked conservative: yes whose
-  path may be a rule and isn't one yet is kept in rush's folder
-  (`cleanup-rules.tsv`, path with ~ and why, tab separated) and said in the
-  news. The prompt tells the agent so. So what an agent found once is
-  offered by rush, without an agent, from then on.
+- Learning proposes, never adds a rule that runs: when Clean up opens,
+  and when a cleanup agent ends, each cleanup session's
+  `cleanup-plan.tsv` is read once (`learn`, keyed `<session>/cleanup-plan.tsv`
+  in the rules file's `takenFrom`, so a dismissed one isn't proposed
+  again), and each line marked conservative: yes whose path may be a rule
+  and isn't one yet becomes a proposal in Settings › Disk (a `cache-dir`
+  rule at low, idle 0, as the built-in ones; its evidence the path, the
+  plan's size and why) and is said in the news. The prompt tells the
+  agent so. Clean up's rules (`cache_rules`) are the built-in ones and
+  the `cache-dir` rules of yours in `disk-rules.json` that are on
+  (accepted proposals, rules you made); `cleanup-rules.tsv` is no longer
+  read. Its lines, learned before rules waited for your yes, are made
+  proposals once (`take_learned_in`, marked by the rules file's
+  `learnedTakenIn`, from the leading rush's first disk read): a learned
+  one as above, one you made at both levels at its days; so nothing a
+  past agent learned runs without your yes.
 
 When the disk is dire and you're away, rush itself (not the agent, which
 would need to run unattended) cleans the conservative set (`dire.rs`,
 from `watch_machine`'s disk read, in the rush that leads, at most every
 30 minutes):
 
-- dire: free disk under Settings › Disk and memory's "Clean up on its own
-  when disk is under" (`cleanupDireGB`: 0 the lower of 5G and 2% of the
-  disk, -1 never; `dire_level`);
+- dire: free disk under Settings › Disk's "When nearly full, clean anyway
+  under" (`cleanupDireGB`: 0 the lower of 5G and 2% of the disk, -1
+  never; `dire_level`), whatever the engine's switch (`disk.auto`) says;
 - away: no key, click or paste in rush (`Model::last_input`, else rush's
   start) for 30 minutes, and the cleanup's plan (its agent Blocked) open
   as long; with no plan yet, what rush knows is used (`dire_due`);
@@ -1394,21 +1732,325 @@ from `watch_machine`'s disk read, in the rush that leads, at most every
   node_modules for a day with no process in them (`touched`). Never a
   worktree, a stopped session's scratch, an orphan, or anything changed
   since the plan. With a plan file, only what it marks conservative and
-  rush's own look agrees with. To it, whatever the plan says, what the
-  cleanup rules say goes now (`DireKind::RuleCache`). Biggest first, until
-  free is back over the level and 2G, then the commands every clean ends
-  with (`pick_dire`'s ends: pnpm store prune, docker's prunes). Xcode's
+  rush's own look agrees with. Before it, whatever the plan says, the
+  disk engine runs at the low level (`run_at`, its rules but the worktree
+  one, with the plugins' candidates); the set is picked only if free is
+  still short. Biggest first, until free is back over the level and 2G,
+  then the commands every clean that did anything ends with
+  (`pick_dire`'s ends: pnpm store prune, docker's prunes). Xcode's
   DerivedData isn't in it: it isn't in a worktree, and rush can't tell
   Xcode's in use;
-- each goes through rush-fleet's checked removals (`clean_stale_temp`,
-  `remove_cache`, `remove_rule_cache`, `run_command`: refused when changed
-  or in use, dry-run aware as `empty-stale-temp`, `remove-cache`,
-  `remove-rule-cache`, `go-clean-modcache`, `run-cleanup-command`, each
-  logged: `temp-cleaned`, `cache-removed` with the cleanup session,
+- each goes through rush-fleet's checked removals (the engine's `apply`,
+  `clean_stale_temp`, `remove_cache`, `run_command`: refused when changed
+  or in use, dry-run aware as `disk-clean`, `empty-stale-temp`,
+  `remove-cache`, `run-cleanup-command`, each logged: the engine's
+  `disk-clean`, `temp-cleaned`, `cache-removed` with the cleanup session,
   `cleanup-command`, and one `dire-clean` with what went and the free disk
   before and after), then the news and a flash say what df shows it freed
   and that the rest waits, and the cleanup session is sent a note
   (queued) to ask the same decisions again for what's left.
+
+The quiet clean (`quiet.rs`, Rust-only) keeps space from piling up until
+the disk is dire: on one machine colima's VM had grown to 75G and two
+tools' logs to 18G before anyone looked. Once a day (`QUIET_EVERY`, the
+last run kept in rush's cache as `quiet-clean` so a restart doesn't run
+another), whatever the free disk, in the rush that leads, with you away
+from rush for `QUIET_AWAY` (10 minutes) and no dire clean running; off
+with "Clean up done work after" off. Nothing is asked. What goes
+(`quiet_set`), each through rush-fleet's checked removals, which look
+again first:
+
+- done sessions' scratch untouched for 3 days, stopped ones' (not done,
+  host gone) for `QUIET_IDLE` (14 days) (`clean_stale_temp`), never a
+  running session's;
+- rush's scratch no session owns, untouched for `ORPHAN_IDLE`, that no
+  running session's id starts (`find_temp_orphans`, `remove_temp_orphan`);
+- the build caches of worktrees nobody works in, never a main checkout,
+  once the worktree outside node_modules and the cache itself sat
+  untouched for 14 days and no process works there (`remove_cache`): a
+  session back in one installs again;
+- what a cleanup rule that waits says goes now (logs, Nx workspaces,
+  Prisma, rules made in Clean up); never a rule that always goes (vitest,
+  go-build), which costs a rebuild while in use;
+- last (`quiet_ends`): pnpm store prune, docker's dangling images and its
+  build cache unused for a week (`DOCKER_OLD_BUILD_PRUNE`) when `docker
+  system df` answers, and colima's trim. Never docker's volumes or unused
+  images.
+
+Each removal is logged as its own event, and the run as `quiet-clean`
+(what went, what stayed and why, the free disk before and after). The
+news says so (`quiet_words`) only when df shows a gigabyte or more freed.
+
+## The disk engine (Rust-only)
+
+Disk cleanup is a core feature, off by default, run by a deterministic
+engine (rush-fleet's `disk` module) on data rules. Plugins only report
+what they find; the cleanup agent only proposes rules.
+
+- Levels by free space (`disk::level`): normal under 50G
+  (`NORMAL_UNDER`), low under 40G (`LOW_UNDER`); nothing at or above 50G,
+  nor when free can't be read (0).
+- A rule (`disk::Rule`): id, title, kind, enabled, and its numbers per
+  level (`normal`, `low`: `Params` with `idleSecs`, `ageSecs`, `keep`,
+  `supersededSecs`); a level with none is one the rule doesn't run at.
+  Kinds: `cargo-target` (a whole target no build touched for idle),
+  `cargo-artifacts` (deps artifacts and incremental sessions older than
+  age; of each crate's builds the newest keep stay, older ones go once
+  superseded old), `worktree` (merged into base, clean, idle, nothing
+  working there), `cache-dir` (a folder its tool makes again, idle; each
+  hex-named folder in it; or Go's module cache through go clean),
+  `tool-command` (a tool's own clean-up, run once), `plugin-candidate`
+  (what plugins report of a kind, idle).
+- The built-in rules are what the clean-ups did on their own before:
+  targets 2 days idle (30 minutes low), artifacts 2 days old (6 hours
+  low), builds past the newest 3 a day old (an hour low), worktrees 3
+  days idle, kache's store emptied when low; plus rules.rs's `BUILT_IN`
+  cache folders and Go's module cache, which Clean up offered, only when
+  low.
+  Why the numbers: a target built every few minutes is never idle (one
+  reached 49G, half of it untouched for 6 hours), and keeps every earlier
+  build of each crate (`build_of`: `lib<crate>-<16 hex>.rlib`, `.rmeta`,
+  `.d`, test binaries and their `.dSYM`; 178 builds of one crate), all
+  too young for the age rule: age alone can't tell a superseded build from
+  a live one, since cargo reuses a fresh build without writing it; three
+  newer builds of the same crate can. Sizes count files with one link
+  only: what kache hard-links frees nothing.
+- `disk-rules.json` in rush's folder, `{ "rules": [...], "proposed":
+  [...] }`, keeps only what differs from the built-in rules (your edits,
+  rules you made, proposals), so an untouched built-in follows rush's
+  defaults as they change; a built-in can be turned off, not removed.
+  Every change reads, changes and writes under a flock on
+  `disk-rules.lock` beside it (`update_rules`, `rush_state::write_json`).
+  A file that can't be read is an error, never the defaults: they'd run
+  what you turned off. A proposal (`disk::Proposal`: the rule, evidence
+  text, who, when) never runs until accepted into rules.
+- Candidates (`disk::Candidate`): path, kind, the rule that found it,
+  bytes on disk and freeable (files with one link only), and the facts
+  that decide it (`Facts`: last build, mtime, merged, uncommitted files,
+  processes working there, main, locked, in use unknown/yes/no, its
+  session, whether that's working now, its worktree, a target's
+  artifacts). Plugins report theirs through the `disk.candidates`
+  service (rush-plugin's `DiskCandidates`, the same JSON); `from_answer`
+  takes them in, leaving out any not absolute or claiming a kind the
+  engine finds itself.
+- What the engine finds itself (`find_candidates`, for the rules that
+  run at the level): cargo targets at each worktree's and main checkout's
+  `target` (the repos sessions work in, worktrees from `git worktree
+  list`) and 3 levels under the scratch roots the caller gives
+  (`temp_roots`: the scratch volume's `rush/` on macOS, the system tmp's `rush/` and rush's old `tmp/`), each with when a build last touched it and its
+  artifacts (deps files with the crate and build `build_of` names, and
+  incremental sessions); the linked worktrees, looked at as reap.rs did
+  (when anything changed, git status, processes working there, how its
+  commits are kept); each cache-dir rule's folders, walked. A target or
+  worktree belongs to the session whose cwd it's in or whose id is on
+  its path, a working one first.
+- On a 1 TB Mac the old cleaner recorded 46.1 GB free at 14:10 UTC
+  and 34.4 GB at 14:53 on November 19. Rush scratch occupied 76 GiB.
+  One working session's 43 GiB target held 22 GiB under
+  `debug/incremental.kache-auto` and another 8 GiB of Cargo targets sat
+  in the project's user cache. The shared kache store was about 21 GiB
+  including blocks cloned into targets.
+- The cargo rules also look one level inside each known repository's
+  namesake folder under ~/Library/Caches and ~/.cache. Only real Cargo
+  targets with the cache tag signature and rustc metadata qualify. A
+  source root with Cargo.toml or .git stays. A working session in any
+  of the repository's checkouts protects its shared target from whole
+  removal. The artifact age rule includes kache's v1/v2 incremental
+  graphs. For each digest, rush ages the rustc crate data by the later
+  of the unit directory mtime and recorded last use. It takes kache's
+  unit.lock without waiting, verifies use has not changed and checks
+  lsof and ps at the incremental root rustc names before removing the graph. Other units can keep
+  building. The unit, lock inode, and kache metadata stay. The shared
+  store still uses kache's native clean command after checking use of
+  the store data directories reported by `kache stats --json`.
+- `plan(candidates, rules, level, now) -> (acts, kept)` is pure: no disk,
+  clock or processes. A target goes whole once untouched for the
+  cargo-target rule's idle, unless a session is working on it; else its
+  artifacts past the artifact rule's age and its crates' builds past the
+  newest `keep` once superseded old are pruned, a working session's
+  target too. A worktree a session is working in, or not yet idle, is
+  neither done nor kept; an idle one goes when nothing refuses it
+  (locked, uncommitted files, git status failed, processes there or not
+  knowing, commits not in the default branch, in use), else it's kept
+  with those reasons. Only what a rule would act on is said to stay.
+  Tool commands run last, after every removal. Of several enabled rules
+  of a kind, the first that runs at the level decides.
+- `apply(act, in_use)` asks in_use right before each removal and goes
+  only on no (not knowing keeps it): through `sweep::remove_tree`
+  (NEVER_TOUCH refused), go clean -modcache, or `git worktree remove`
+  unforced then `git worktree prune` (the branch stays). A target that
+  isn't one any more stays. A dry run writes each down instead.
+  `in_use`: `lsof +D` by its path, then `ps axeww` (a process other than
+  rush naming the path in its arguments or environment: macOS hides
+  platform binaries' environment, Homebrew's cargo and rustc show
+  theirs); couldn't run is unknown, which keeps it.
+- `run(scan, handed, rules, free, now)` finds, plans and applies, and
+  logs one `disk-clean` event: free, level, what it did (path, what,
+  rule, freed), what it left and why, freed; or why it did nothing
+  (enough free, free unknown, nothing a rule says goes).
+- The bundled clean-ups (go-, rust-, js-, git-clean) report what they
+  find through `disk.candidates` (kinds `go.*`, `rust.*`, `js.*`, above
+  under the clean-ups) and remove nothing on their own; their picked
+  rows remove through `apply`.
+- A tool command runs only when its program, named bare, is a known tool
+  (`KNOWN_TOOLS`: kache, go, cargo, pnpm, npm, yarn, bun); anything else
+  stays, "not a known tool", so a rule written into disk-rules.json is no
+  way to run anything else.
+- `run_at(scan, handed, rules, free, level, now)` is a run at a level
+  whatever free says: the dire clean's, at low.
+- The switch (rush-ui-projects-machine `diskauto.rs`): config.json's
+  `disk.auto` ("Clean on its own when disk is low"), off by default. With
+  it on, the rush that leads runs the engine from `watch_machine`'s disk
+  read (statfs, already sampled every 5 seconds). Healthy and unknown
+  readings start no scan. The first eligible scan runs immediately.
+  At steady pressure the interval is 10 minutes under 50 GiB and 2
+  under 40 GiB. Crossing into a worse level or losing 1 GiB from the
+  baseline (the latest run or a subsequent high) shortens it to one
+  minute. The automatic pass rechecks free space between acts and between ordinary
+  Cargo artifacts. It stops once the starting
+  level has recovered or free space is unknown. Each artifact gets its own
+  final open-file and process check. If one becomes busy, the event records
+  the files already removed and why the rest of the batch stopped.
+  Runs are off the UI, never two
+  at once (`engine_lock`, which the dire clean holds too). The scan is
+  what rush knows: the repos its recent sessions work in (their main
+  checkouts; git lists the worktrees), every session with a folder (its
+  id, where, mid-turn as working), `temp_roots`, `process_cwds`, HOME.
+  Plugins answering `disk.candidates` have `CANDIDATES_WAIT` (10s) to
+  say; one that doesn't is left out of that run. A run that removed
+  anything says so in the news ("disk: rush freed 3.0G on its own (2
+  things, by its rules)"). If a fresh statfs reading after cleanup is
+  still under 40 GiB, the news gives the remaining space and points to
+  Settings › Disk, once until space recovers. A rules file that can't
+  be read is a disk-clean event and said once.
+- Taken in once, before the first run (`take_plugins_in`, marked by
+  `disk.pluginsTakenIn`): rust-clean's or git-clean's old `auto-clean`
+  setting "true" in plugins/settings.json (read directly: the plugins
+  no longer declare it) turns the switch on; git-clean's `worktree-idle-days`,
+  when set, becomes the worktree rule's idle at both levels
+  (`update_rules`).
+- Spotlight and Time Machine (`disk/quiet.rs`, Settings › Disk's
+  section of that name; `quietScratch`, unset on, and `quietProjects`,
+  opted in): once an hour, whatever the switch says, the rush that
+  leads (`diskauto::watch_quiet`, off the UI) gives rush's scratch
+  roots, each repo's `.claude/worktrees` and every checkout's `target`
+  (and, opted in, the checkouts) a `.metadata_never_index`, which
+  Spotlight skips, put in the repo's `info/exclude` first so git never
+  shows it, and excludes them from Time Machine with one `tmutil
+  addexclusion` (the sticky xattr; no admin). What's done already (the
+  file there, the xattr set) is left, so a quiet pass writes and runs
+  nothing. FSEvents itself can't be stopped per folder; this stops
+  what reads it. Turning a switch off undoes nothing. No tmutil in a
+  test's sandbox.
+- A plugin's candidate in a cache folder a rule removes whole, or at
+  its path (your rules too), is removed once, by that rule (`plan`'s
+  `once`): of whole removals (cache folders and plugins' candidates), one
+  another holds is left out.
+- Proposals (`disk/propose.rs`): `add_proposals` takes one only with
+  evidence and when `check_rule` passes: an id and a title, numbers at a
+  level at least, a `cache-dir` folder where a rule may be
+  (`cache_dir_allowed`: directly in a cache root, or `may_be_yours`; never
+  NEVER_TOUCH, never climbing out) with a why, a `tool-command` of
+  `KNOWN_TOOLS` with a why, a `plugin-candidate` of a plugin's kind
+  (`plugin.what`, not one the engine finds) and never `js.pnpm-store`
+  (pnpm's store is `pnpm store prune`, never removed whole), targets and
+  worktrees with an idle, artifacts with an age or keep and superseded.
+  An id that's a rule of another kind is refused. One that does what a
+  rule or proposal there does at the same numbers (`same_rule`: ids,
+  titles, whys and on/off aside, ~ made home) is dropped; one of the same
+  id as a proposal replaces it. `propose` keeps them under the lock, by
+  and at as given, each source (`<session>/<file>`) once, and logs
+  `disk-proposed` (added, same, refused with why).
+- The cleanup agent's research (rush-ui-projects-machine `research.rs`,
+  `research_now`, Settings › Disk's Research now, wired in session_core's
+  `start::install`): rush looks first, off the UI (Clean up's survey and
+  the never-touched biggest, `home_map`'s tops and big untouched folders,
+  the plugins' `disk.candidates` by kind, their cleanup reports, the
+  rules), then starts the cleanup agent ("Disk research", asking mode,
+  `care_allow`) told to delete, stop and run nothing that changes the
+  disk, the rule kinds as JSON with `KNOWN_TOOLS`, pnpm's store as `pnpm
+  store prune`, the rules and proposals there are as JSON (propose none
+  again), and to write `$TMPDIR/disk-proposals.json` (`PROPOSALS_FILE`:
+  each rule with evidence: paths, sizes, what made them and how it's
+  known, when they changed, why it's safe). When a cleanup agent ends
+  (`end_care`), its plan and research file are taken in (`take_in`) and
+  the news says how many were proposed and what was left out and why.
+  Not while a cleanup agent is at work.
+
+### Settings › Disk (Rust-only)
+
+The page (rush-ui-settings `disk.rs`, `PAGE_DISK`, after Remote) shows
+and changes the engine's rules; it reads `disk-rules.json` and the
+newest 20 `disk-clean` events off the UI (again after 2 seconds, as
+Remote does) and writes only through `update_rules`.
+
+- Disk: the switch "Clean on its own when disk is low" (config.json
+  `disk.auto`, off by default: what `diskauto.rs` obeys); the two levels,
+  read-only (normal under 50G, low under 40G); the last run (when, free,
+  level, freed, or why it did nothing); and "Research now", shown only
+  once something gives it its work (`disk::on_research`, which
+  session_core's `start::install` calls with `research::research_now`:
+  the cleanup agent in research mode, which proposes and removes
+  nothing).
+- When space runs short (note: "whether Clean on its own is on or off"):
+  the three disk rows that were General's "Disk and memory", moved here
+  so everything about the disk is on one page; their config.json keys
+  are as they were (`cleanupDiskGB`, `cleanupDireGB`, `trimRunningTmp`),
+  so nothing is migrated. General keeps the memory row, its section
+  renamed Memory. "Offer a cleanup when disk is under" (care.rs, 20G
+  unless set): the sheet with Clean up now and the cleanup agent.
+  "When nearly full, clean anyway under" (dire.rs, the lower of 5G and
+  2% unless set): named apart from the switch, and its words say it runs
+  even with the switch off and what it does: the rules at their low
+  numbers (the Low level's number from `LOW_UNDER`, so the two can't
+  disagree), all but the worktree rule, then its own set only until
+  there's room. The switch's own words say the same from its side: off,
+  the rules run on their own only in the nearly-full clean. "Trim a running
+  session's temp files" (rush-host's trim.rs) says "under 20G free"
+  rather than "low", which on this page is the engine's 40G level.
+- Scratch volume (macOS only, after Spotlight and Time Machine): "Give
+  scratch its own volume", off until made. Its value: off (scratch goes
+  in /tmp/rush), on (the mount, whether FSEvents logs it, whether
+  Spotlight indexes it, read with statfs, the no_log file and `mdutil
+  -s` off the UI with the rules), made but not used and why, or making
+  / removing. enter asks first ("Make a volume for rush's scratch?",
+  saying it shares the disk's space; or "Remove the scratch volume?",
+  saying everything on it goes), then runs one admin script through
+  `osascript … with administrator privileges` off the UI, so macOS's
+  dialog asks for the password once; cancelling says the volume was left
+  as it was. Removing is refused while a running session's TMPDIR
+  (`rush_host::client::list`, `running`) is on it, and the script checks
+  the device is still `rush-scratch` at the mount before `diskutil apfs
+  deleteVolume`. Each is logged as a `scratch-volume` event. Nothing
+  offers it elsewhere: no news, no notice. Encrypted, the row says "on,
+  encrypted, like your disk", and the question making it says so; a
+  locked one reads "made, locked · rush unlocks it when it starts; till
+  then scratch goes in /tmp/rush". `diskutil apfs list` is read with the
+  rest (whether it's made, encrypted, locked), `fdesetup status` once a
+  process.
+- Rules: one row per rule, built-in then yours: ● on / ○ off, its title,
+  its numbers at normal and at low (`2d`; artifacts as `6h, 3 past 1h`:
+  age, builds kept, superseded; `runs` for a command; `–` where it
+  doesn't run), `changed` (yellow) for a built-in that differs from
+  rush's or `yours` (blue), then what the runs read did: freed (green),
+  and how many it left with the first reason, from the newest run that
+  left any. space turns it on or off, enter opens its numbers (each at
+  each level, typed as 30m, 6h, 2d, 1w or 0, keep as a count; or stop it
+  running at a level, or have it run there, starting from the other
+  level's numbers), r puts a changed built-in back, x twice removes one
+  of yours (a built-in can only be turned off). About says what it does
+  (a command word for word, and that it never runs when its program
+  isn't in `KNOWN_TOOLS`), its numbers in words, rush's numbers when
+  changed, and what it did lately.
+- Proposed: each proposal as a rule row with who proposed it and when;
+  enter asks before accepting, showing the rule whole (a tool command
+  word for word, its numbers, the evidence, who) and accepting moves it
+  into rules, on, replacing a rule of the same id; e edits its numbers
+  first; x twice dismisses it. "none waiting" when there are none.
+- What the runs did is read back from the event's `did` and `left`
+  lines as `event_fields` writes them (`path: what (rule, freed)`,
+  `path: why (rule)`); a test writes them with `event_fields` and reads
+  them back, so the two can't drift apart.
 
 ## The Projects tree (Rust-only)
 
@@ -1477,7 +2119,10 @@ no lock and follows while a view on the Mac holds it, read every 2
 seconds, as Go's main.go:252-260 does (`lead::follow_while_led`). A hosted view (`rush open <id>`,
 rush-ui's `hosted.rs`, Go's NewHosted: one session at the whole width,
 ctrl+6 for every agent beside it, no command bar, only ctrl+q quits;
-`RUSH_RENDER_HOSTED=<id>` draws it for `--render`) never leads either,
+`RUSH_RENDER_HOSTED=<id>` draws it for `--render`; `--bare`, Rust-only,
+cuts it to a strip, the session's own agents a row each and its
+conversation, session_core's `bare.rs`, `RUSH_RENDER_BARE=1` for
+`--render`) never leads either,
 so `leads()` is neither. What only the rush that leads does:
 
 - ends what agents left running and orphans past their grace
@@ -1551,6 +2196,12 @@ so `leads()` is neither. What only the rush that leads does:
   of its own the session still runs (its result names the task, the
   host's `Info.background` has it) waits 30 minutes, as one in a tool;
   and "rush moved it to the background" is said only when the host did.
+  A run is told of once ever: the told runs are kept in
+  `nudged-subs.json` (`rush_state::nudged`), so a restart or another
+  rush doesn't tell the session again (each nudge wakes it and re-sends
+  its whole context). A run whose meta file says `"finished":true`
+  (read again while it isn't, as Claude Code writes it as the run ends)
+  is never a running tile (`SubagentRuns::stats`), so never told.
 
 Go's other leading jobs (moving pending sessions, putting idle agents to
 sleep) aren't ported, so nothing more is gated. A key or command you
@@ -1612,10 +2263,15 @@ and signals to other processes as well (the sweep's `lead-trial.sb`).
 Every session gets two folders, set in its environment by the host
 (`server.rs`, where it starts the agent):
 
-- `$TMPDIR`, its scratch: `tmp/<project>/<id>`, linked from
-  `sessions/<id>/tmp` (rush-host's `tmp.rs`). Builds, clones, downloads,
-  caches. It may be cleaned whenever nothing has it open: the host's
-  low-disk trim (`trim.rs`), done work's clean-up and Projects › clean.
+- `$TMPDIR`, its scratch: `/tmp/rush/<project>/<id>/`, or
+  `/Volumes/rush-scratch/rush/<project>/<id>/` with the scratch volume
+  (an older session's `tmp/<project>/<id>` in rush's folder), linked from `sessions/<id>/tmp`
+  (rush-host's `tmp.rs`, see "Sessions' scratch folders"). Builds,
+  clones, downloads, caches: short-lived. It may be cleaned whenever
+  nothing has it open: the host's low-disk trim (`trim.rs`), done work's
+  clean-up, Projects › clean, and the system at reboot and of what's gone
+  unused for days. So never a git worktree or uncommitted work: those go
+  in the repository's `.claude/worktrees`, or `$RUSH_KEEP`.
 - `$RUSH_KEEP`, what it or you may want to look at again (screenshots,
   outputs, logs, reports): `keep/<project>/<id>`, linked from
   `sessions/<id>/keep` (rush-host's `keep.rs`). A tree of its own, so
@@ -1626,7 +2282,13 @@ Every session gets two folders, set in its environment by the host
   scratch has gone, the oldest first until there's 5G. Never one whose
   host runs, nor one something has open (lsof).
 
-The prompt every agent gets (`SCRATCH_PROMPT`) says which goes where.
+The prompt every agent gets (`SCRATCH_PROMPT`) says which goes where:
+`$TMPDIR` short-lived (cleaned whenever nothing has it open, at reboot,
+or once unused for days: "may", as the scratch volume isn't emptied at
+reboot),
+worktrees and anything with uncommitted work in `.claude/worktrees` or
+`$RUSH_KEEP`, never `$TMPDIR`, and `$RUSH_KEEP` for what's looked at
+again (30 days).
 Plugins keep theirs in `$RUSH_PLUGIN_DATA` as before. Projects › clean
 doesn't list kept folders yet, nor does the Overview show `$RUSH_KEEP`.
 
@@ -1801,7 +2463,8 @@ check, on one page after General (`PAGE_USAGE`, rush-ui-settings
 - Then what the transcripts say, once read: totals, the heaviest
   sessions, findings and handovers ("Where the figures show" below).
 
-Left where they were, on purpose: General's Hibernate, Disk and memory,
+Left where they were, on purpose: General's Hibernate, Memory (its disk
+rows went to Settings › Disk's "When space runs short"),
 Stalls (the machine and the list, not tokens), and "#compact starts on"
 (your own /compact's choice, not something rush does by itself); Config's
 "At a usage limit" (it's the order of that page's grid); Claude Code's
@@ -2147,6 +2810,36 @@ an estimate: the strong model might have taken more or fewer turns. It
 shows as a finding, and in the advisor's digest. Subagent rows in
 sessions already show their model, read from the subagent's transcript.
 
+### Every model as a harness's own subagents, and tiers (Rust-only)
+
+Full detail is in `docs/native-agents.md`.
+
+**What an adapter gets.** `StartOptions` carries `others` (an `OtherAgent` for each model or tier to offer, under its plain name with a description) and `delegate` (`rush_core::adapter::Delegate`, which runs one call and blocks until it's answered).
+
+**How rush answers.** The host (`rush-host/src/native.rs`) builds the offers from `spawn_agent`'s own picks, so it respects the same enabled adapters and accounts. The Delegate runs the call through `SubAgents::spawn` as a hosted child of the session (Meta `spawnedBy`). Only harnesses in `native::NATIVE` get this:
+
+- **Claude Code** registers each model as an `--agents` stand-in on haiku (`maxTurns` 1, no tools), plus SDK hook callbacks. PreToolUse swaps the task for a one-word one; PostToolUse runs the real task and returns the answer as `updatedToolOutput`. Each call costs one haiku turn.
+- **Codex** gets a `run_agent` dynamic tool on `thread/start` and answers `item/tool/call` itself, with no extra hop.
+
+Every other harness with MCP is told rush's `spawn_agent` is its own subagents (`OTHERS_NOTE`). Pi and Antigravity keep their shell stand-ins.
+
+**Tiers.** `others::place` puts a model in a tier (top, workhorse, quick) with traits (long-context, vision, cheap) based on the words in its id. `Config.modelTiers` overrides that, and it's set in Settings › Config with `t`.
+
+**Picking a model for a tier.** A tier name, optionally followed by traits, is accepted wherever a model name is. `native::tier_pick` picks a ready model with quota, choosing the least-held provider, so parallel calls spread out. A process-wide hold list counts the calls that are running. The run's Meta gets `spawnLabel` = "top · astra", which the card, the Subagents panel and the board show.
+
+**GLM fix.** `agents::takes` used to refuse a provider that rides the leader's own harness whenever the leader's cell for it wasn't on (GLM, whose ★ is ZCode). Now it falls through to the general rule, and the `*-claude` pairs list their provider's own models.
+
+**One call, one row.** In Claude Code the stand-in and the hosted run share the Agent call's id: the PreToolUse hook starts the model, and the run's `spawnStep` is that `tool_use_id`. `Runs::rebuild` leaves out Claude Code's run for any call a hosted run answers. The Orchestrator lane for the call takes the hosted run's name ("top · astra") and its liveness.
+
+**GLM in Claude Code, as Z.ai's guide sets it up** (`cross::zai_env`, for glm-claude only). On top of `claude_env`'s endpoint, key, empty API key and no nonessential traffic, it sets:
+
+- opus, sonnet and fable to the model picked, or `glm-5.3[1m]` when none is picked
+- haiku and `ANTHROPIC_SMALL_FAST_MODEL` to `glm-5.3-flash[1m]`, so background jobs run on Flash
+- `ANTHROPIC_MODEL` to the model picked, with `[1m]`, which is also passed as `--model`
+- `API_TIMEOUT_MS=3000000`, `CLAUDE_CODE_MAX_CONTEXT_TOKENS` and `CLAUDE_CODE_AUTO_COMPACT_WINDOW` at 1M, and `DISABLE_TELEMETRY=1`
+
+The pair reports a 1M window (`ContextWindower`), where it used to fall back to the 200K default. DeepSeek and Ollama in Claude Code are unchanged.
+
 ### Images in tool results (Rust-only)
 
 Go counted an image in a tool result as nothing (only its text parts'
@@ -2484,6 +3177,271 @@ own adapter, `read_history`), again only once their file grows: their
 steps and replies go under the step that ran them, and Changes takes
 their edits.
 
+### What enter does while it works, and "all tasks" (Rust-only)
+
+The box's edge says what enter does, not a name for it: "enter queues
+it for when it's done", "enter guides it at its next step", "enter
+stops it and sends", then "ctrl+t to guide" (the next way; not said
+of an agent that only queues). Go's edge said "queuing · ctrl+t coalesce":
+"coalesce" was the host's word for batching what's typed into the turn
+under way, and nobody knew what it meant. The task row on the box no
+longer has "all tasks ›" at its right, over the edge's words; it ends
+the last row of the open list ("+12 more · all tasks ›"), a click on
+any of whose rows opens Tasks as before, and all of the head opens and
+shuts it.
+
+The task row's head takes the cursor (`keys::stack_nav`, `tasks_keys`,
+`TASKS_REF`): ↑ from the box lands on it, enter and space shut and open
+the list, ← shuts it, → opens it and then the Tasks view, ↓ and esc are
+back in the box, ↑ goes on up to the card, the queue, the dock and the
+conversation ("Where the cursor goes", below). The
+hints under the box say ctrl+t changes "what enter does while it
+works" (Go named the four ways), and a message sent flashes "sent ·
+ctrl+r lists what you've sent" (Go: "ctrl+r › Sent has it"); "The two
+message boxes", below, has the rest.
+
+### Where the cursor goes (Rust-only)
+
+One model for an open Session, in every layout (alone at any width,
+beside the list, wide with its column). Go's keys differed from place to
+place; where they did, these five rules win
+(`session_core::keys::stack_nav`, `side::focus_key`, tests in
+`screens_tests/session_core/tests_cursor.rs`, a table of place × key →
+place for each layout):
+
+1. **↑ ↓ go through what's on screen, in the order it's drawn.** From
+   the box up: the task list's head, the card that waits, the queue's
+   messages last first, the dock's runs and tasks bottom to top, then
+   the conversation's rows. ↓ undoes ↑ a stop at a time and ends in the
+   box. No stop is passed over. (Go: a card took ↑ before the task
+   list's head; ↑ from a card went to the conversation past the queue;
+   ↓ from the conversation went to the box past the dock's bottom rows
+   only by luck of which hook saw it first.) Rows drawn in the column
+   beside a wide conversation are not in this walk: they are the
+   column's.
+2. **→ opens the thing under the cursor; ← shuts it, then steps back.** → on a thing
+   already open goes into it (the task list's head: the Tasks view; a
+   run: its pane). ← on a row shuts what's open round it; with nothing
+   open it lets go of the row, and in an empty box with nothing picked
+   it goes back to the list, as Go's ← did (esc is the agent's, so ← is
+   the way back). (Go: → from the box went into the column and ← came
+   out of it.) Kept from Go: → on an agent in the list opens
+   it, and ← pushed three times against the start of typed text asks
+   "Back to the list?".
+3. **tab, and { }, change pane.** tab and } go on: list → conversation
+   → the column or views panel beside it, if there is one → list. { goes
+   back one. With nothing beside the conversation this is Go's tab.
+4. **esc steps out a level at a time**: the column → the box (the row
+   picked in the conversation still picked) → no row picked → the list.
+5. **enter acts on the thing under the cursor and space does the same
+   wherever enter acts** (the task list's head, a column item, a row
+   that opens). In the box enter sends, as ever.
+
+One mark for the cursor: `▍` in orange on the selection's ground
+(`dock::picked1`, `conversation::cursor_mark`), on a conversation row
+(Go: a grey `▏`), a queued message, a dock row, a column item and the
+task list's head (was `▌`). While the column or the views panel has the
+keys the conversation's mark goes faint and the box's top line says
+"picking beside · typing or esc returns here", so one pane is lit. The
+hint row names the moves from where the cursor is: on the task list's
+head, on a row ("→ ← open · shut"), in the column ("↑↓ pick · enter ·
+→ open · esc back to message · tab Agents"), and in the box "tab the
+side" where → used to be.
+
+A card that waits has the keys from the start while the box is empty
+(its letters answer it), so with one up the walk starts on the card; a
+card is a stop only over an empty box, as before. ctrl+n, from anywhere
+in a conversation, opens the agent that has waited on you longest
+(`needsjump`).
+
+The column scrolls (`Side.top`, `Side::reveal`, `side::wheel`): it was
+cut at its foot, so a pick could go below it. Its window follows the
+pick, keeps to its ends, and says "↑ N more" / "↓ N more" on the rows
+it gives up; the wheel over it moves it and not the conversation. The
+pick is kept by the item's name from frame to frame, not its row, so
+rows arriving above it don't move it.
+
+Subagents with many shells (`running::running_preview`): the few runs
+drawn (five) follow the run the pick is on *or whose task it is on*.
+Go followed only a run picked, so stepping up through runs with shells
+of their own, each step onto a shell of a run past the fifth drew the
+first five again with the pick out of sight. Under a run at most four
+of its tasks are drawn, round the pick, with "… N more above" and "+ N
+more" (`DOCK_JOBS_SHOWN`); the column, which scrolls, draws them all
+(`Ctx.whole`).
+
+Switching between subagents: alt+↑ and alt+↓ open the previous and next
+run of the session, from its box, from a run's pane, and from inside a
+hosted child (`subview::cycle_sub`, `subpane::child_key`), without going
+back to the list of them. esc from a child's empty box is its parent
+with that run's pane open. The child's breadcrumb says so: "· subagent 2
+of 5 · alt+↑↓ the others · esc back".
+
+Queues round subagents say whose they are: the session's own is "queue
+for the main session" while a run's pane is open beside it, a run's is
+"queue for <its name>" with "one goes each time it ends a step", and
+the count on a run's row is "✉2 queued" (was a bare "✉2").
+
+### The two message boxes: one model, one set of words (Rust-only)
+
+The Agents box under the list (`list_extras::prompt`) and a Session's
+box (`session_core::keys`, `dock`, `sendmode`) take the same keys for
+the same things and say them in the same words. Each thing has one word:
+
+| word | what happens to your text | key | how it comes back |
+|---|---|---|---|
+| send / sent | goes to the agent now | enter (ctrl+enter while it works) | ctrl+r, the history |
+| queued | waits for the turn under way to end | enter while it works | ↑ picks it |
+| guide | goes into the turn, read at its next step | enter, once ctrl+t chose it | ctrl+r |
+| clear / cleared | wiped from the box (esc, ctrl+c) | esc | cmd+z or ctrl+/ (undo) |
+| set aside | out of the box, back in it after you send | ctrl+p | ctrl+p (the empty Agents box: #stash) |
+| history | what you sent, set aside, cleared and replaced | ctrl+r (#stash) | enter puts one in the box |
+| more | every key, as you have them | f1 | |
+
+"Stash" stays the history's name (its sheet's title, #stash, Settings ›
+Plugins) and the setting that can call it Drafts; nothing a key does is
+called stashing any more (the drafts plugin's Stash words are "Set
+aside", "set aside"; Go's were "Stashed", "stash", "your stash"). A
+decision held off the box says "set aside and answer" (was "stash and
+answer").
+
+**Flashes.** Every way text leaves a box flashes where it went and the
+one key that gets it back (`hooks::keep_sent` with `Went`, `hooks::
+cleared`, the drafts book's `stash`): "sent · ctrl+r lists what you've
+sent", "queued for when it's done · ↑ picks it to change" (Go said
+"sent" of a queued message), "sent into the turn · it reads it at its
+next step · ctrl+r …", "cleared · cmd+z or ctrl+/ brings it back" (Go
+also named the history, a second way back), "set aside · back in the
+box after you send · ctrl+p brings it back now". With something set
+aside, sending adds "what you set aside is back in the box".
+
+**The hint row** under either box, in a fixed order: what enter does now
+(only with something typed), then at most two keys that matter most in
+this state (`sendmode::box_keys`: typed and working, ctrl+enter and
+ctrl+t; typed and idle, ctrl+p and ctrl+r; empty, the way back to what
+was cleared, then to what was set aside, the queue's ctrl+enter, ctrl+x
+where esc can't stop it, ctrl+r), then f1 and esc saying what it does
+now (`sendmode::esc_word`: "clear" with text, "stop the turn" on a live
+turn, else "back"; Go said "back" whatever esc did). The Agents box
+says the same: ctrl+p set aside while typing, undo's keys for two
+minutes after a clear, #stash with something set aside, and f1, not
+Go's ?, which is a letter once something is typed. f1's rows say it in
+the same words (the keymap's titles: "history: …", "… brings back what
+you cleared", "what enter does while it works: …"), and #stash's
+description names ctrl+p, not Go's ctrl+s, which does nothing of the
+kind.
+
+esc with a selection in the Agents box lets go of it first, as a
+Session's box does (Go cleared at once).
+
+Left as they differ, for the list's sake: with nothing typed in the
+Agents box, ctrl+p and ctrl+r are the list's (split, rename), so #stash
+is the way to the history there; ctrl+y redoes in a Session's box but
+opens the pull request from the list (shift+cmd+z redoes in both).
+
+### A turn waiting to be tried again (Rust-only)
+
+A provider's error (529) has the host try the turn again, 15 s then
+doubling, eight times. The header said "retrying · 1 of 8 in 12s" and
+nothing else did, and no key stopped it. Over the box now
+(`dock::retry_row`): "↻ trying again in 12s  try 1 of 8 · a message
+goes now · ctrl+x gives up", gone while the try runs. ctrl+x there
+sends the host `interrupt`, which with a retry waiting and no turn
+running gives it up (`gave_up`, "you stopped it trying again", the
+generation moved on so the timer's send is moot); the session stays
+and your next message carries it on. The header says "now", not Go's
+"in –", once the time has come. The header's folder is bright and
+bold, so the project a session is in reads at a glance.
+
+### What you open, counted (Rust-only)
+
+`rush_ui_base::usage::opened` writes a `ui-open` event (`rush events
+-k ui-open`) with two fields, `what` and `name`: a sheet's type as
+`Model::open_sheet` takes it (`Sheet::type_name`), a session's view as
+`show_view` changes it, a preset shown, a # command run, a / command
+rush answered. Names of rush's own only (`tidy`: one short word, else
+nothing is written): never what's typed, a session's name or a path.
+It's there so what is never opened can be found and taken out; the
+log said nothing of the UI before.
+
+### The list's columns, some turned off (Rust-only)
+
+`Model::col_widths` hid each column under a width worked out for all six
+on (CPU and running under 96, tokens under 76, RAM under 64, cost under
+44), so with only CPU on it was gone in a list RAM alone would still
+show in. With any column turned off in Settings, those left go only
+when the row has no room for them and 40 cells of name
+(`ROOM_FOR_NAME`), in the same order. All six on, the widths are Go's.
+
+### The list's WORK column and weights (Rust-only)
+
+- A rush session's host counts what it has done as it hears its agent,
+  never by reading a transcript: its task list's tasks done and in all
+  (`taskwatch::Watch`, TodoWrite and TaskCreate/TaskUpdate) and the files
+  its Edit and Write calls changed and weren't refused, its subagents'
+  too, shell writes not (rush-host `work.rs`). They're kept in the
+  session's `work.json`, so a woken host counts on, and said in
+  info.json's `work` (`rush_core::agent::Work`), which the fleet puts on
+  the row (`Agent::work`). Any other row, and a rush session that hasn't
+  touched its list or a file since, has none: its cell is blank.
+- The WORK column (`list.rs` `widths`, between TOKENS and COST, 13
+  cells) says `13/18 · 42f`. It's on by default (Settings, "work") but
+  only there while some row has work, so a list of none looks as Go's.
+  Narrow, it goes before cost: with Go's six on, it first takes running
+  and CPU's place, then goes too, the name keeping `ROOM_FOR_NAME`.
+- A weight by each name, three cells (`Work::weight`): by the files
+  changed plus the tasks still open, none for no count, one up to 5,
+  two up to 20, three past that. Dim, faint where the row's mark is; drawn
+  only where every row keeps `ROOM_FOR_NAME` for its name after it
+  (`weighs`), the name column and the header's LATEST moved by it.
+- "Sort rows by" takes `work` as it takes cost: like the others it marks
+  the header (▾); rows within a section keep their section's order.
+
+### One name for a model, and a new session's effort (Rust-only)
+
+A Claude alias (`fable`, `opus[1m]`) is named as the model it runs now:
+`rush_claude::modelname::model_name` reads `pricing::alias` first, so
+"fable" is "Fable 5.2" wherever the agent's namer is asked
+(`Registry::model_name`, `look::model_word`). Go said "Fable" for the
+alias and "Fable 5.2" for the id, and the session's status row said
+"fable 5.2" (PrettyModel) over a `/model` list of bare ids. The status
+row's model now asks the namer too (its `· 1M` kept), and `/model`'s
+rows say the name before their note (`rushcmd::named`). The other
+`pretty_model` copies (the overview, the account's usage, the opening
+card) still say ids their own way.
+
+The New session sheet (shift+tab in the box, `newsheet.rs`) has a third
+row, effort, where the route's harness takes one: ←→ go round its
+efforts, the first "as Settings has it", and what's picked goes out as
+`StartOver.effort` for that one session.
+
+### A long Changes list (Rust-only)
+
+Go lists every file a session changed in the order it first touched
+them, whatever their number; a session of six thousand files, most of
+them only what its shell commands seem to have written, was a wall with
+its edits lost in it. Up to 30 files (`changes::FLAT`) the list is
+Go's. Past that (rush-ui-session-core `changes.rs`, `folders`):
+
+- The files with lines of their own come first, and the heading counts
+  only them (files, lines, reviewed). What only shell commands wrote is
+  under one row after them, shut: `▸ 4757 more by shell, their lines
+  not counted` (`more:shell`).
+- More than 30 files, in either part, go under their folders: one row a
+  folder, by name, shut, with how many files it holds and what they add
+  and delete; a file under it is said by its name alone. A folder (or
+  the shell's row) holding the picked file is open, so a file picked
+  from the column beside the conversation is always in sight.
+- Space, enter or → opens and shuts these rows as it does a file's
+  (`changes::opens`).
+
+At any length, a row too narrow for all of a file's turns says the
+first and the last (`#2 … #475`) where Go said neither turns nor counts,
+and the counts alone when even that has no room (`turns_right`).
+`shell_writes` no longer takes a URL or another machine's path for a
+file of the folder (`file:///x`, `me@box:site/`: a colon before any
+slash, `elsewhere`).
+
 ## Screens
 
 rush-ui's frame (`src/frame/`) is what every screen hangs off: the
@@ -2594,10 +3552,7 @@ is made. Everything below is in `rush_ui::frame`.
   go and dialled again, its message put back in the box. The host's
   count of the context (`Said::Context`) is kept on the session's
   `Conn`, with what it never used worked out once per count, not per
-  frame. A room set up from a chat (#discuss, #intervene) opens the
-  room screens' set-up sheet (`social::roomsetup`, as #room does): its
-  members' configs and the room kept and started are `Hosts` calls
-  (`room_member`, `open_room`) off the UI thread. Renaming from enter's
+  frame. Renaming from enter's
   first answer is the list's `list_extras::rename::start_rename` (ctrl+r,
   #rename, and enter once you chose it renames). #compact's model list
   has Ollama's decision models to prune with (`Hosts::decision_models`,
@@ -2650,15 +3605,22 @@ is made. Everything below is in `rush_ui::frame`.
   In a session the card has no message box under it (beyond Go, whose
   card waited for ↑ above the box: two ways to answer read as one too
   many): it takes the keys as it comes (`up_only` leaves it out) and
-  keeps them whenever no conversation row is picked; esc and ↓ off its
-  last row do nothing. Something else (enter on its row, or any
+  keeps them whenever no conversation row is picked; ↓ off its last row
+  does nothing. Esc lets go of it (`Conn::q_let_go`; it did nothing at
+  first, while the box said "esc returns here"): the box is drawn again
+  and has the keys, for a message as ever, the card stays, no longer
+  taking every key back, and ↑ from the empty box (or a click) is back
+  on it. From the card, `{` and `}` go back to the list as they do
+  from the box (the card took them: there was no way out to the list
+  but answering), and so does esc twice, the let-go card's hint saying
+  so. Something else (enter on its row, or any
   character not an option's letter: `question::own_typed`) brings the
   box up as the answer's own (yellow edge, ✎, "something else · enter
   gives your answer", `dock::message_box`), and esc or ↑ from it empty
   goes back to the choices, the draft kept. On a Wall tile esc closes
   the card with the tile still asking. A card set aside marks its block's Open
   (`render::decisions_gone`): the block says "set aside · d opens the
-  card", and the column beside and the catch-up no longer list it. The
+  card", and the column beside and the Orchestrator board no longer list it. The
   mark is the view's, as the sent mark is: a session opened afresh reads
   the block as open again until a message of yours comes after it.
   A card takes every decision (Go stopped at nine while the block's row
@@ -2717,6 +3679,38 @@ is made. Everything below is in `rush_ui::frame`.
   what was picked on the `Conn` (`picked`), put back when the host
   refuses it. The session's own commands come whole on
   `Session::command_list`.
+- **Which step shows opened** (`render::draw`, `step_open`,
+  `worth_opening`). Rust-only: Go opened the newest step whatever it was,
+  so each read drew its file's lines as it went by. The newest step shows
+  opened only when that's of use: one that failed or whose tests failed,
+  an edit or a write (its diff), a picture, one still running, a question
+  or any tool that isn't a look at the disk or the web. A read, a search,
+  a listing, a fetch, a web search and a shell command that came back fine
+  stay one row, as the steps above them are; enter opens it. A step you
+  opened or closed stays as you left it, and verbose opens them all.
+- **The row at the foot of a running turn** (`render::draw::live_line`).
+  Rust-only words: Go picked one of a dozen phrases for each state by the
+  time it began ("warming up", "switching it off and on again",
+  "squinting at the output"), which said nothing of the state and read as
+  a state of their own. Each state has one fixed phrase: `starting` (the
+  turn has produced nothing yet), `thinking`, `writing`, `reading the
+  results` (a step came back and the model has the floor), `working`
+  (anything else), and `compacting the context`. After it, as before: how
+  long, the turn's time, tokens streamed, tokens in and a cold cache, and
+  under it the retry or stall line. Two things it says that Go's didn't:
+  a turn that has produced nothing while something an earlier turn
+  started still runs (a step still running there, else a task of the
+  session's, one holding its turn before one in the background) leads
+  with `waiting on <command> · <how long it has run>` and adds `your
+  message has waited <time>` (`this turn has waited` when no message of
+  yours started it), and is never called stalled (a task in the
+  background needn't hold the agent, so the turn is said to wait on one
+  only after 30 seconds of nothing, `HELD_AFTER`; until then it's named
+  as beside a turn at work); and a turn at work
+  beside a task of the session's that runs on (a command sent to the
+  background, a monitor, a job) ends its facts with `<command> still
+  running <time>`, `and N more` when there are others. A command is named
+  by its first words, past a cd, cut to fit (`command_words`).
 - **Pausing and killing a chain's command** (`session_core::jobkeys`,
   shells.go). k and p act on the command of a running Bash call's chain
   that runs now (`Session::running_part`): its processes are matched
@@ -2724,16 +3718,31 @@ is made. Everything below is in `rush_ui::frame`.
   millisecond) and ended or signalled off the UI thread. What's paused
   lives in `projects_machine::shells`'s one map; the conversation marks
   it (`Options::paused`) and rush lets them all go on as it quits.
-  In the conversation (`render::draw::chain`), a running chain's step row
-  says its place (`2/3 cargo test`, runningPart), each command its time
-  beside it (`Session::part_marks`, partMarks: ✓ how long, the spinner
-  and how long for the one running now, ✗ where it failed), and under the
-  commands a row of the keys: k skips the command running now, x stops the
-  whole chain, p pauses (with "↑ pick this step, then" until it's picked;
-  new in the Rust port, Go showed them only in the hint row). Code's check
-  line and Trail's step line say the place too, Chat's bubble foot and
-  Catch-up's "Still going" name it; Code shows the keys, Trail once the
-  step is picked.
+  In the conversation (`render::draw::chain`), a chain that runs is a
+  list of its steps under the step's row (`chain_list`; Rust-only, Go drew
+  the command's whole text): a row for each command with how it stands
+  (`Session::part_marks`, partMarks: ✓ and how long it took, the spinner,
+  how long it has run and the process busy under it, ⏸ paused, ✗ where it
+  failed, ○ not started), the last two lines printed under the one
+  running, then one row of keys, `▸ enter opens it · x stops the chain`
+  (with "↑ pick this step, then" until it's picked). A heredoc's lines
+  fold into the command's name (`python3 (59-line script)`), a pipeline is
+  named by the command it starts with, and a name is cut to the width. k
+  and p are in the hints at the foot of the screen. The step's row leaves
+  out the place while the list shows. Enter opens the call as written, as
+  a finished one is drawn and as Go drew a running one: the row says its
+  place (`2/3 cargo test`, runningPart), each command has its time beside
+  it, and under the commands a row of all the keys: k skips the command
+  running now, x stops the whole chain, p pauses (new in the Rust port,
+  Go showed them only in the hint row). A loop, an if and a script file
+  keep that drawing while they run. Code's check line says the place too,
+  Chat's bubble foot names it; Code shows the keys.
+  A process that fits two commands of the chain equally (step 3's
+  `| grep -n "a b"` beside step 2's `grep -n`) went to the earlier one
+  (partOf's rule), so the chain said step 2 ran, from when step 3's
+  pipeline started, while step 3's tests did. Rust-only: such a process is
+  the later command's when another process seen in the same look can only
+  be that command's (`Chain::watch`, `part_ties`).
   A pipeline is one command of the chain (one place, one time; k and p
   act on all its stages together) but drawn split by pipe
   (`shell::pipeline_stages`): the stage doing the work on the command's
@@ -2991,7 +4000,10 @@ is made. Everything below is in `rush_ui::frame`.
   message). Never in the system prompt, which stays the same for the
   cache; the conversation leaves it out of your message
   (`transcript::STALE_VIEWS_LEAD`, only as the message's last
-  paragraph). The agent's set clears the grey. **Views off** (Settings, Agent views;
+  paragraph). An agent that takes rush's notices at its tool calls
+  (`Info.inbox`: Claude Code) gets the line there instead, once, headed
+  as rush's word (`inbox::NOTICE_NOTE`), and your message goes as you
+  wrote it: agents took the line at its end for yours (Rust-only). The agent's set clears the grey. **Views off** (Settings, Agent views;
   config `viewsOff`, on by default): the panel and list lines hide, the
   prompt part and the `view` MCP tool aren't given to agents started
   afterwards, a call is refused and no sweep or notice runs. The agent's
@@ -3083,7 +4095,12 @@ is made. Everything below is in `rush_ui::frame`.
   what a line left out is kept by `which*10+line` for /statusline.
   Account readings: logins' through the logins agent's `PlanReader`
   (`accounts::state::readings`), others' from quotas.json; `fetch.rs`
-  reads both again every `usage::EVERY` with a loop running. A Claude
+  reads both again every `usage::EVERY` with a loop running, on a
+  wake-up of its own (`arm`, Rust-only: the list is read again only when
+  something changes, so on an idle machine nothing was read, rows aged
+  into "not read since", and a sign-in nothing used was never renewed,
+  a read being what renews one), every saved login among them, the one
+  in use too (after a switch it isn't ~/.claude's). A Claude
   plan without a 5-hour limit (Anthropic's top plan, since Go): its
   5-hour window, absent, null or sent with no reset time, is read as
   none (`rush_claude::usage::Window::five_hour`, also on usage.json
@@ -3102,6 +4119,22 @@ is made. Everything below is in `rush_ui::frame`.
   an agent reading any account's, a session's billing and its host's
   rush version (no Info for them), the name's @handle, headerGit, the
   hover on the label and its click to switch.
+- **ctrl+n from a conversation** (`header.rs` `waiting_elsewhere`;
+  `session_core/needsjump.rs`). Rust-only: it opens the agent that has
+  waited on you longest, the open one not counted (Go's ctrl+n is the
+  list's and only picks its row). The header with a conversation open is
+  the list's, as tall as Go's: a one-row header with a yellow chip was
+  tried and undone as noisy.
+- **← in a conversation goes back** (`session_core/keys.rs`), as Go's
+  leavePane: it shuts what's open round the picked row, then lets go of
+  the row, then goes to the list. Making it only shut, with esc the way
+  back, was tried and undone: esc is the agent's.
+- **"Sort rows by" orders rows** (`list.rs` `rebuild`, `picked`).
+  Rust-only: a column picked (recent, cost, cpu, ram, tokens, work,
+  time) orders the rows inside each section, biggest first, ahead of the
+  section's own order; "name", the default, keeps each section's own.
+  Go's sortLess ran only under a plugin's own sections, so the setting
+  moved the ▾ and no row.
 - **clanker's reactions** (`clanker.rs`). What `session_core::finish`
   keeps (`Finish.fx`) is drawn on him as Go's clkFX: drawing the header
   moves the reaction on a frame for every 70 ms gone and asks for a wake
@@ -3137,11 +4170,49 @@ is made. Everything below is in `rush_ui::frame`.
   link's kind off the UI; the TUI turns lookups on as it starts
   (`cmdbar::linkkinds::start`: `look_links(true)`, and `on_lookup`
   sending a frame on a lane of one, never waiting), tests and `--render`
-  leave them off. `cmdbar/linkkinds.rs` keys what the UI does by kind:
-  a pull request's link opens its sheet (`prsheet::open_pr_link`, asked
-  of gh by its url, read from the link's lookup) from a click in a
-  message, and its menu offers Open in rush and Merge… first. Merging
-  only ever asks; nothing goes to GitHub without a key.
+  leave them off. The kinds are a pull request, an issue and (Rust-only)
+  an Actions run (`LINK_GITHUB_RUN`, `gh run view`, badged `▶ failed`);
+  `rush_gh::ghpr::github_link` also reads a commit's and a repository's
+  address, with nothing to look up.
+- **A GitHub link's popover** (Rust-only; Go opened a pull request's
+  whole sheet from its link). A click on a GitHub link of any of those
+  kinds (`cmdbar::linkkinds::open_known_link`), its right-click menu or
+  o on its step (`linkmenu::open_link_menu`) opens `cmdbar/linkpop.rs`:
+  a box 52 wide at most, hung under the cell clicked (`Model::click_at`,
+  set while a press is handled; above it when there's no room below)
+  or, from a key, in the middle. The sheet frame draws it
+  (`Sheet::popover`, `sheet::popover_box`/`popover_at`): its title and
+  state in the top edge (`#482 Fix the login redirect ─── open`, a run's
+  `CI · title ─── failed`), no blank rows, nothing behind faded while it
+  hangs by a click. Inside: one quiet facts line (repo · branch → base ·
+  checks; a run's branch and failed job), its parts dropped from the end
+  to fit; the links out first (`↗ Open on GitHub`, a PR's Checks and
+  Files, a run's Failed job, an issue's Comments, a repo's Pull requests,
+  Actions and Issues), flowing onto more rows as the width needs, then
+  `⧉ Copy link`; then the actions in groups, folded, each showing its
+  rows as a faint hint cut to fit (`▸ Review  approve · request changes ·
+  comment`, `▸ Merge  squash · merge commit · rebase`, `▸ In rush  PR
+  sheet`, a finished run's `▸ Re-run  failed jobs · all jobs`). Keys:
+  ↑↓ by row, ←→ along a row of links, → or enter unfolds a group, ← or
+  esc folds it, esc with nothing unfolded closes; each row's letter (lit
+  orange, an unfolded group's rows choosing first) does it; a click on a
+  row does it, a click outside closes the box whole. Nothing is done
+  without a key: approve and merge ask through the PR sheet's own
+  questions (`prsheet::ask_approve_link`, `ask_merge_link`, the merge
+  question's y being the way picked), comment and request changes open
+  the PR sheet writing, and Re-run asks before `gh run rerun`. The whole
+  PR sheet is In rush's PR sheet, never opened by itself. Any other link
+  keeps the link menu.
+- **#1234 links to its issue or pull request** (`rush_convo::issuelinks`,
+  Rust-only). In a message's text, a #number that starts a word (not a
+  URL's anchor, an entity, nor in `code` or a link) links to
+  github.com/<owner>/<repo>/issues/N of the session's repository, which
+  GitHub sends on to the pull request when N is one. The repository is
+  the session folder's origin (`github_repo`: https, ssh, scp-like;
+  GitHub only), asked of git once per folder on a thread of its own with
+  lookups on, and drawn again once it lands (`linkinfo::landed`); the
+  session being drawn holds it in scope (`Scope`, in `Renderer::render`
+  and `window`).
 - **The list and the Session side by side.** `list.rs` groups each
   section by project (Settings' split by project) and draws the rail look
   or the classic; `list_extras/split.rs` decides the layout as Go's
@@ -3219,6 +4290,27 @@ is made. Everything below is in `rush_ui::frame`.
   Past Go, ctrl+enter for a session rush can't send to at once (open in
   a terminal, past, not connected) puts the text back in the box and
   says why (`queue::cant_send_now`); Go's sendQueueNow said nothing.
+- **Images in the message box (Rust-only).** An image is a chip in the
+  text (`[Image #1]`). Over the box, the images in its text are drawn
+  small in a row, in the order their markers stand, each over its
+  number (`dock.rs` `draft_pictures`, 16 by 4 cells, as many as fit and
+  "and N more"). Backspace after a chip (or delete before one) picks it
+  first and the next takes it, where Go took it at once: with the cursor
+  drawn on the letter after an image, backspace read as joining the
+  lines. A chip picked whole is lit as one block (orange, reversed) and
+  no cursor is drawn (`InputBox::content`). Esc with something picked
+  lets go of it; only the next clears the box. A HEIC or HEIF file
+  (macOS's screenshots and photos, which no agent reads) is an image on
+  macOS too: rush's copy of it is made a PNG by `sips` on a thread of
+  its own as it's attached (`imagerefs::keep`, `as_png`), so a
+  screenshot dragged from its corner preview is an image, not the path
+  of a temporary file gone a moment later. A paste that is only an
+  image's name or path with no such file here (`names_far_image`: a
+  picture copied on another Mac comes through the shared clipboard to
+  the terminal as its name) asks the clipboard for the picture itself
+  (`clipimage::paste_named`) and attaches that; the name goes in as
+  text only when the clipboard holds no picture, and over ssh, where
+  the clipboard is out of reach, rush says only the name came through.
 - **Pictures.** `screens/session_cards/pictures.rs` draws an image fitted
   to a box of cells in quarter blocks (Go's convo/picture.go and thumb.go
   where Kitty isn't there), each image and size made once on a thread of
@@ -3252,7 +4344,7 @@ is made. Everything below is in `rush_ui::frame`.
 
 ## Conversation views (Rust-only)
 
-The Conversation tab has five views, one for every session, kept in
+The Conversation tab has four views, one for every session, kept in
 config.json as `convoView` ("" is Normal). Each answers one question:
 
 - Normal: everything, as always.
@@ -3268,28 +4360,41 @@ config.json as `convoView` ("" is Normal). Each answers one question:
   file until enter opens the whole diff, and a line for each check (tests,
   builds, linters) with its result, time, and "→ passed next run" when a
   later run of it passed.
-- Catch-up, "what happened while I was away?": one card for every turn
-  since you last looked at the session (`Options.since`), drawn with the
-  last turn; the turns it covers before that draw nothing, and the turns
-  before it a row each (enter opens them in Normal). The card: needs you
-  first (open decisions, waiting permissions, what the last message
-  asks) with `[answer]`, Done (each answer's first sentence, no model
-  call), Changed, Checks, Said to you (the rest of the last answer),
-  Still going (running steps and background tasks). Never looked: the
-  last four turns. A turn is new when it did anything after that: its
-  end, or its last step's when the end came over an hour later (a turn
-  left open is ended when rush reads it). "Last looked" is kept per
-  session in the UI
-  (session-core conversation.rs `looked_since`): a look runs while the
-  conversation is drawn frame after frame (`Model::frames`); one begun
-  after a frame without it, 30 s or more later, starts from the end of
-  the one before.
-- Trail, "where did the time go?": what you said, then a line a step on a
-  time axis, steps of a kind quicker than 10 s side by side merged ("read
-  4 files"), a bar as long as the step against the turn's longest, the
-  slowest marked when it took 10 s and 30% of the turn, the reply's first
-  sentence, and a line splitting the turn into thinking, tools (their
-  spans, overlaps once) and waiting on you.
+- Orchestrator, "who's doing what?" (Rust-only): a lead's session as the
+  agents it hands work to. Each turn you started is two labelled lines
+  or a few: what you said (2 rows at most) and what the lead answered
+  (3), opening the turn. Turns woken by an agent's news (a background
+  subagent's notice, a "Codex (agent 21bcc40e) finished:" report) draw
+  nothing. Under the last turn, a board: "Agents  2 working · 14 done ·
+  $41.20" (what the agents whose cost is known cost), what needs you
+  (`[answer]`, as Normal's needs), then every
+  agent it started: its subagents (Agent/Task calls, how they stand from
+  their background task, else their step) and those it started through
+  rush's spawn_agent (at work from "as agent <id>" till that agent's
+  report comes, or its own session while rush has it found). Those at
+  work come first, oldest first, then those done, newest first, eight of
+  them and "and N more before them". One row an agent, in columns
+  (Rust-only, the live board): its mark (orange ✻ at work, yellow ?
+  asks, dim ✓ done, red ✗ failed, ✕ stopped or lost), what it was given
+  (the subagent's description, what the agent was asked), its model
+  (`rush_claude::modelname`; a hosted run's "top · astra"), what it's
+  doing, its cost and how long it has run or ran ("12m"). What it's
+  doing is its newest step as tool and main argument ("Edit draw.rs",
+  "Bash rg -n x crates": from its own session when rush hosts it, else
+  the subagent call's own steps, else its background task's progress),
+  "asks: …" when it waits, and once ended "done · " and its last words
+  (its session's last answer, its report, else the lead's first
+  sentence on it). Cost is its own session's (turns, else its list's,
+  else its requests at list prices) or, for Claude Code's subagents, the
+  requests made under the call at list prices; the model is those
+  requests' or the call's `model`. Unknown, the cell is blank: a
+  spawn_agent run rush hasn't found yet has no cost or step, and a
+  subagent of a harness that reports no requests under its call has no
+  model or cost. Narrower, the cost column goes, then the model; never
+  the step. Enter on a row opens its step in Normal. Read from every
+  turn, so the board costs what the session's steps do; it's drawn with
+  the last turn only, its key holding every task's and found agent's
+  state, and the clock while one works.
 
 ⌥s (session.preset, also ctrl+] g) goes through them; the tab row names
 one other than Normal and a click on it opens a picker; enter or a click
@@ -3297,28 +4402,28 @@ on a turn or a step in any of them opens it in Normal. Changing view
 keeps the picked row, else the turn at the top.
 
 They are `Options.preset` (rush_convo::Preset), part of the renderer's
-signature (and `since` with Catch-up): the same parsed turns, drawn a turn
-at a time (render/draw/presets.rs), so only the turns in view are drawn
-whichever is picked. Catch-up's first turn is counted again as turns come
-(`Renderer.catch`), and its last turn's key carries the background tasks
-it says are going. Checks are read from the command's words (cargo, go,
+signature: the same parsed turns, drawn a turn at a time
+(render/draw/presets.rs), so only the turns in view are drawn whichever
+is picked. Checks are read from the command's words (cargo, go,
 npm/pnpm/yarn/bun scripts, make, pytest, eslint, ruff, tsc, …) and its
 exit code, never from one harness's own result shape.
 
 `cargo bench -p rush-convo --bench render`, 3000 turns at 120 wide
-(µs per frame):
+(µs per frame), before Orchestrator (not measured yet):
 
-| frame | Normal | Chat | Code | Catch-up | Trail |
-|---|---|---|---|---|---|
-| cold, at the end | 780 | 559 | 192 | 235 | 173 |
-| warm, at the end | 4.3 | 5.8 | 2.2 | 18.5 | 4.3 |
-| warm, mid-way | 4.0 | 5.5 | 1.9 | 18.4 | 4.1 |
+| frame | Normal | Chat | Code |
+|---|---|---|---|
+| cold, at the end | 780 | 559 | 192 |
+| warm, at the end | 4.3 | 5.8 | 2.2 |
+| warm, mid-way | 4.0 | 5.5 | 1.9 |
 
 Cold frames swing with the machine's load (a run under heavier load had
 Code's at 3151 µs and Normal's main-bench one at 2925 µs); warm frames are
-the steady cost. Catch-up's window holds ~50 turns of one row each before
-the card, so its warm frame checks 50 turns' keys: still far under a
-millisecond.
+the steady cost.
+
+Catch-up ("what happened while I was away?"), Trail ("where did the time
+go?") and Live ("what is it doing?", a card a watcher model wrote) were
+views until v0.1.0-beta.17; a `convoView` naming one now reads as Normal.
 
 ### Which view fits (Rust-only, off by default)
 
@@ -3331,10 +4436,10 @@ seen; a glance at the list and back isn't one), or a turn ends while it's
 open. A moment waits while a key or the wheel moved in the last 3 s.
 
 The rules (rush_convo::suggest, a pure function of a digest of counts
-from the last finished turn and the time away) pick first: back with
-unseen finished turns → Catch-up; files changed and checks run (the
-Code view's check detection) → Code; a turn of 2 minutes or more mostly
-in tools → Trail; mostly talk, two steps or fewer → Chat; a short turn
+from the last finished turn, the session's agents and the time away)
+pick first: a session that has handed work to three agents or more →
+Orchestrator; files changed and checks run (the Code view's check
+detection) → Code; mostly talk, two steps or fewer → Chat; a short turn
 that changed nothing → Normal; anything else is unclear. Only then is the
 session's harness's quick model asked, through the advisor's Ask (the
 adapter's Querier, headless), off the UI thread, at most once per session
@@ -3347,79 +4452,10 @@ says `Code view fits · changed 4 files, ran tests  ⌥t take it`
 (session.take_view_suggestion, ⌥t or ctrl+] T). Switch changes the view
 only as you come back, never when a turn ends, and says so with ⌥t going
 back. A suggestion left showing until the next moment, or another view
-chosen, is turned down; per moment and view (`back:catch-up`) rush keeps
+chosen, is turned down; per moment and view (`back:chat`) rush keeps
 how often each was taken and turned down in view-suggest.json in rush's
 folder, and after three turned down in a row it isn't made again (one
 taken starts the count over). session-core viewsuggest.rs.
-
-### Live, "what is it doing?" (Rust-only)
-
-A sixth view whose story a model writes (rush-convo live.rs, drawn by
-render/draw/presets.rs `live`). Two layers on one card, the last turn's;
-the turns before are a row each:
-
-- Facts, from the session itself, free and always right: what needs you,
-  the step running and for how long, what changed (+/−), checks and how
-  they came out, what you ran. Catch-up's card gathers the same (`facts`,
-  shared). The story never overrides them: the watcher is told not to
-  repeat them, and the card draws them from the session either way.
-- Story, from a watcher model: a headline, phases done of planned (a bar
-  and "2/3  66%"), and up to 6 blocks of 12 items by id, each one of
-  steps, timeline, list, kv, bars, callout or text. It answers with a
-  JSON patch (blocks replaced by id or added, removed, reordered), never
-  drawing code; what it gets wrong in a block is left out, and an answer
-  with no JSON changes nothing. Its own vocabulary, not the view panel's
-  blocks: rush-convo can't reach rush-host's.
-
-The watcher (rush-ui-session-core storywatch.rs) is one query each time
-through the session's harness (the advisor's Ask, as view suggestions
-ask): Sonnet for Claude Code's sessions, else the harness's quick model,
-held to live::SCHEMA. It's sent the dashboard as it stands and only
-what's happened since (live::delta: a line a finished step, the turns'
-asks and answers, the task list when it changes; ≤ 6,000 chars, the
-middle steps cut first), so no process stays up between asks. The
-system prompt, tools and schema come first and are the same every time,
-so asks read them from the cache. The Now line is the small-job
-model's (rush_core cheap: Apple Intelligence first), asked as the step
-running changes and cleared until it answers.
-
-When: only while a session's Live view is drawn. As it opens (the first
-time the last 3 turns; coming back, what's new since), as soon as a
-turn ends, and while one runs at most every 20 s (live::EVERY), only
-when there's something new. A failed ask is said on the card ("the
-watcher couldn't say: …") and tried again after 20 s, told the same
-again. The stories of the last 16 sessions looked at are kept.
-
-Measured (one ask as the Cli asker runs it, Claude Code 2.1.322, a 1.5k
-char update to a dashboard of one block, 5 runs): 3.3–3.8 s, the
-`claude -p` at 141–165 MB footprint (median 157) for those seconds and
-nothing after; the first ask 2.1¢ (it writes 4,769 tokens of system,
-tools and schema to the cache), each after 0.28¢ (232 tokens out, the
-same read from the cache). Every answer patched. Planned first was one
-Sonnet process kept up while the view is open (~150 MB the whole time,
-its conversation growing and the cache reading all of it): a query each
-time costs the same and holds no memory between asks.
-
-Frame cost: `cargo bench -p rush-convo --bench render` ("live:" rows and
-the Live preset's), on the fullest story (6 blocks of 12), 3,000 turns,
-w120, CI's macOS runner (footprint run 43615184800; its times wander
-by half between runs, the allocations don't):
-
-| | µs | allocs |
-|---|---|---|
-| Live opened (cold frame at the end) | 208 | 955 |
-| the same frame again, a turn running | 0.5 | 2 |
-| mid-way | 2.3 | 0 |
-| the story changed, then a frame | 84 | 946 |
-| what's new, first time (3 turns) | 12 | 77 |
-| what's new, nothing | 0.1 | 2 |
-| the prompt | 51 | 681 |
-| an answer applied | 95 | 1,391 |
-
-A running turn's key holds the tick (its spinner turns); the card has
-none, only times, so it holds the clock alone and is drawn again as
-they change, not every tick: the same frame cost 89 µs and 945
-allocations before (run 43610924730), Normal's 6–7 µs.
 
 Not possible: Claude Code's Code Mode (`CLAUDE_CODE_EXPERIMENTAL_CODE_MODE`)
 works only in an interactive terminal, not `-p` or the SDK, so no rush
@@ -3494,11 +4530,7 @@ The boxes are in every view (presets.rs), the same box and keys:
   with a check's look (✓/✗/✕/✱, `$ command`, its code, its time);
   enter opens its box under its line. A block not run is its box, with
   ▶ run, under the turn's changes.
-- **Catch-up**: "You ran" lines for what you ran since you last looked
-  (the newest 4), enter opening one's box under the card; one running
-  is under "Still going".
-- **Trail**: a run is a `you ran` line with its time bar, where it
-  started among the steps (never the "slow" one).
+- **Orchestrator**: not shown; it's about the agents.
 
 A run (`rush_convo::ShellRun`, kept by the UI in session_core's
 `shellbox.rs` and handed to the view as `Options::shells`) is the
@@ -3601,25 +4633,152 @@ a run that sends itself). Once it ends it's a box again.
 **A click on a command** edits it (the same ✎ edit), unless it runs
 now. Letter keys on a picked box keep their actions.
 
+**In a terminal, sudo and passwords** (Rust-only, opt-in). A run has
+no terminal by default, so sudo fails with "a terminal is required to
+read the password". Settings › General › Commands you run has three
+rows, all off until you turn them on, and nothing offers them unasked:
+
+- **Commands you run: in a terminal** (`shellTerminal`). The run is
+  started as `rush pty-run <shell> <script> <exit> <in> <asks>` in place
+  of the `/bin/sh` runner, in the same session of its own with its
+  output to the same file (`ShellRun::tty`, kept). pty-run
+  (rush_sys::pty) opens a pseudo-terminal (100×30, ONLCR off so a new
+  line stays `\n`), starts `$SHELL -lc` on it as a session leader with
+  it as its controlling terminal (TIOCSCTTY), stdin still /dev/null (a
+  command reading stdin ends as before; sudo, ssh and the like open
+  /dev/tty), TERM=xterm-256color, PAGER and GIT_PAGER `cat` (a pager
+  would wait for keys). What the terminal writes goes to stdout through
+  `Clean`: SGR colours kept, other CSI, OSC/DCS strings, charset picks,
+  bells and other C0 controls taken out, a sequence cut between reads
+  read whole; `\r` and `\n` stay. pty-run forwards TERM, INT, HUP and
+  CONT to the command's group (✕ stop's TERM reaches it; a TERM it
+  outlives 2.5 s is followed by KILL), reads for 300 ms after the shell
+  ends, then writes the exit file itself (128 + signal when one ended
+  the shell), so the follower never ends before the output is in.
+  Running in a terminal, a command's background jobs get a hangup when
+  its shell ends, as in a terminal window. Without the row, a run whose
+  output has sudo's "a terminal is required…" (or the older "no tty
+  present…") has rush say once while it runs which row gives it one.
+- **Passwords commands ask for: typed in its box** (`shellPasswords`).
+  pty-run reads the terminal's mode each pass (50 ms at most): echo off
+  with line mode on (`pty::asks`; sudo's, ssh's and passwd's prompts,
+  not a full-screen program's raw mode) makes `<log>.asks`, removed as
+  it changes back. The follower turns that into `Shared::asks`; `sync`
+  sets `ShellRun::asks` and picks the box when nothing is picked and the
+  message box is empty (a `!` run just started). The box draws
+  `password ••••` (`ShellRun::typed`, a count; the characters are only
+  in session-core's `Kept::secret`, a `Vec<char>` zeroed when dropped)
+  and "type it · enter gives it to the command · rush keeps none of
+  it". While it asks, every character typed on the picked box (box keys
+  like x, s, k, p too) and a paste's first line go into the field; ⌫
+  rubs one out, ctrl+u all, ctrl+c stops the run, esc wipes it and
+  unpicks. enter writes it and a new line, off the UI thread, to the
+  run's FIFO `<log>.in` (`pty::send`, O_NONBLOCK, failing once pty-run
+  has gone), whose bytes pty-run passes to the terminal and zeroes. It
+  is never drawn, logged, saved or sent anywhere else. Without the row,
+  a run that asks has rush say once which row lets you type it.
+- **Touch ID for sudo** (macOS, shown once /etc/pam.d/sudo_local or its
+  template is found; `rush_sys::touchid`). Read off the UI as General
+  opens. On writes sudo_local as `turned_on` makes it: the file as it is
+  (or the shipped `sudo_local.template`, or the template's text when
+  neither is there) with its `#auth sufficient pam_tid.so` line
+  uncommented, or such a line put in before the first rule that isn't
+  pam_reattach's. Off comments that line out again. It's written as a
+  temp file put in place by `osascript -e 'do shell script
+  "/usr/bin/install -m 0444 -o root -g wheel <tmp>
+  /etc/pam.d/sudo_local" with prompt "…" with administrator
+  privileges'`: macOS's own dialog asks, rush never sees the password,
+  and /etc/pam.d/sudo is never touched. Cancelled, the row stays as it
+  was and says so. With it on, sudo in a box run in a terminal shows the
+  Touch ID screen through pam_tid (in tmux it also needs pam_reattach).
+
 **A rush watch in the background** (Rust-only): an agent's Bash call
 that put `rush watch pr|run` in the background draws, in the
-conversation, the watch's card in place of `↳ running in the background
-· <id>` and its output file (`Options::tasks`, set once a frame by
-session-core's taskcards.rs from the dock's card, `jobs::job_card_line`;
-part of each turn's key, so the turn is drawn again as it moves): its
-pull request or runs, a bar and ✓/✗/◌ counts, what it waits on, then
-`~4m left` (or `2m over the usual`) from the record's `expectEnd`, and
-how long it's waited. While a card shows, the conversation is drawn again
-each second. The agent is told none of it: the watch says once, briefly,
-how it ended.
+conversation, the watch's head row in place of `↳ running in the
+background · <id>` and its output file (`Options::tasks`, set once a
+frame by session-core's taskcards.rs, `jobs::watch_head`; part of each
+turn's key, so the turn is drawn again as it moves), laid out as the
+dock lays it out (below). Once the watch has ended it stays, one row
+saying how it went (`passed in 8m · 2m ago`, `✗ check failed: <why> ·
+30s ago`), for a day. The agent is told none of it: the watch says once,
+briefly, how it ended.
 
-In the dock and under its step the card is a few rows tall
-(`JobCard::rows`, 2026-11-09): under its row, each check that failed a
-row of its own (three, then "✗ N more failed"), and those still running
-on one row; what it ends on and when GitHub was last asked come under
-it once it's picked. Two running monitors or more go under one Monitors
-row in the dock (`fold:monitors`, `jobs::monitors`), saying how many
-watch and how many watches have a failure, which opens them under it.
+### Task rows (Rust-only, 2026-11-15)
+
+A background task is drawn the same in the dock and under the call that
+started it (list_extras `taskrow.rs`): a mark (the spinner while it
+runs, ✓ ✗ once done), what it is bold, where it is dim, and on the
+right a slot that's never cut: a bar and its counts, then its clock.
+The place gives way first, then the bar shrinks from 12 cells to 4 to
+keep the name whole, then the name is cut (to 12 cells at least), then
+the bar and its counts go, the clock last (`head_row`, `Right::lay`).
+At 80 columns:
+
+```
+ ✶ Release  v0.1.0-beta.18 · 2683631                 ━━━━──────── ✓1 ✶2 6m / ~9m
+     ✓ build x86_64-unknown-linux-… 4m12s   ✶ build aarch64-apple-darwin 5m58s
+     ◌ publish
+ ✗ CI  rush/beside-asks · 8379d25                       ━━━━━━━━──── ✓1 ✗1 ✶1 7m
+     ✓ fmt 1m00s   ✗ check 6m00s   ✶ linux 7m00s
+     ✗ check  test render::presets::orchestrator ... FAILED
+ ✓ CI  rush/guests · 714c3c5                               passed in 4m · 2m ago
+ ✻ cargo build --release                              212/430 ━━━━━─────── 1m04s
+   › Compiling rush-convo v0.1.0 (/Users/me/src/rush/crates/rush-convo)
+```
+
+(the snapshots, crates/rush-ui/tests/snapshots/taskrow_*.txt, are the
+exact rows at 80, 56 and 40 wide.)
+
+- **A rush watch** (pr or run), from the watch plugin's card
+  (`JobCard::task`, a `TaskCard`): the workflows' names (or `#<n>` for
+  a pull request) and branch · sha (or its title); a bar of its checks
+  (passed green, failed red, the rest faint) and ✓/✗/spinner counts;
+  how long since its first check started and, from how long its
+  workflows usually take (eta.rs, the record's `expectEnd`), `6m / ~9m`,
+  yellow once past it. Under it its checks as chips (✓ ✗ ⊘ –, the
+  spinner while one runs, ◌ before it starts; each one's time), on two
+  rows at most: when they don't fit, those that passed are one `✓ N
+  passed` chip and the rest end in `+N more`. A failed check is red,
+  and under the chips (two at most) with the first line of its log that
+  says why. A watch holding a failure until the rest finish has a red ✗
+  for its mark. Picked in the dock, what it ends on and when GitHub was
+  last asked come under it. Ended: one row, as above.
+- **Any other command** (or monitor): its command shortened
+  (`short_command`: no `cd … &&`, `2>&1`, redirect to /dev/null, `|
+  tail`, `| head` or `| tee`), and when its output says how far it has
+  got (rush_convo's `render::progress_any`: what `progress` knows of
+  cargo, xcodebuild and ffmpeg; cargo test's results since its last
+  `running N tests`; else a last line's `n/m` or `n%`) a bar with its
+  counts; its CPU and memory when read, or `⚠ error in recent output`;
+  its clock (42s, 1m04s, 12m, 1h05m). Under it, its last line that says
+  something (`› …`, not a bar's or a spinner's leftovers). Under its call
+  in the conversation, the same progress is a row above its facts
+  (`taskrow::progress_row`).
+
+The dock's heading says how many run (`Shell  2 running`), not "in the
+background". What the watch keeps for it is additive in its record
+(rush-watch live.rs): each job's name, state, start and end, and a
+failed one's first cause (`first_cause`, its log read once a job, only
+for a watch running as a background task); and as it ends, the record
+again with `ended` and `outcome` in `watch/ended/<task>.json`, kept a day
+(`save_ended`, `ended_for`), so `live_for` still says it has gone. The
+UI reads a finished task's record only when its command was a rush
+watch, a minute between looks for one that has none, never again once
+read (prwatch card.rs `ended_card_for`).
+
+Nothing draws more often for it: the frame's tick, which turns every
+spinner, moves once a second (rush_ui_base `wake_draw`), and
+taskcards.rs asks to be woken a second on (`EVERY`) while a task runs;
+a running task's output is read once a second (`Runs::from_of`). The
+dock is drawn each frame anyway; a turn with a card is drawn again when
+its row changes, which is once a second while it runs, and never once
+it has ended. `cargo bench -p rush-convo --bench progress` times
+`progress_any` over a 30-line tail, which the dock asks of each command
+it shows each frame.
+
+Two running monitors or more go under one Monitors row in the dock
+(`fold:monitors`, `jobs::monitors`), saying how many watch and how many
+watches have a failure, which opens them under it.
 
 **✎ edit** (e), on a box's top edge before it's run and after, turns the
 box into an editor of its commands (`Options::shell_edit`, drawn by
@@ -3644,20 +4803,23 @@ shell (`shellbox::set_fake`), which also keeps nothing on disk.
 
 A bundled plugin, `context-guard` (rush-bundled `contextguard/`), on by
 default, that steps into an agent's tool calls through its hooks to keep
-what goes into its context lean. Five rules, each its own setting, all on
+what goes into its context lean. Seven rules, each its own setting, all on
 by default, each with a number you can set (Settings › Usage › Context
 guard; Settings › Plugins › context-guard turns the plugin on or off and
 says where its rules are, not showing them twice). Each step-in is
 logged in the session's events (`hook-denied` with `rule`, `why`,
 `tool`, `path` or `command`; `hook-squeezed` with `before`, `after`,
 `cut`; `hook-shrunk` with `path`, `copy`, `from`, `to`, `before`,
-`after`, `tokens_before`, `tokens_after`; `hook-nudged` with `why`), so
+`after`, `tokens_before`, `tokens_after`; `hook-nudged` with `why`;
+`hook-model` with `subagent_type`, `model`, `why`), so
 `rush why <session>` and `rush events -k hook-denied` show what rush did
 and why.
 
 ```
   agent ── Read ──▶ PreToolUse ─┐                     ┌─ deny + why
-  agent ── Bash ──▶ PreToolUse ─┼─▶ rush gate hook ───┤
+  agent ── Bash ──▶ PreToolUse ─┤                     ├─ input changed
+  Agent, SendMessage,           │                     │
+  agent_send ─────▶ PreToolUse ─┼─▶ rush gate hook ───┤
   (ran) ──────────▶ PostToolUse ┤   context guard     ├─ output squeezed
   (failed) ───────▶ ...Failure ─┤   first, then the   └─ nothing
   compact/clear ──▶ PreCompact, ┘   search guard, gate
@@ -3667,12 +4829,13 @@ and why.
 How. `StartOptions.tool_hook` (rush-core) is a command for rush's
 context guard; the host sets it to `rush gate hook`, the gate's own
 command. A harness with hooks installs it: Claude Code's
-`conn::context_hooks` adds PreToolUse `Read`, PostToolUse
+`conn::context_hooks` adds PreToolUse `Read|SendMessage|mcp__rush__agent_send`, PostToolUse
 `Read|Bash|Edit|Write|MultiEdit|NotebookEdit`, PostToolUseFailure `Bash`,
 PreCompact `*` and SessionStart `compact|clear`, beside the inbox's
-hooks; before a Bash call the gate's own PreToolUse hook asks it.
+hooks; before a Bash or Agent call the gate's own PreToolUse hook asks it.
 `gate_hook` hands every input to `Host::context_step` first; the guard's
-answer wins, and hooks after a call are never the gate's to rewrite.
+answer wins (but for the runaway guard's refusal of a new agent, which
+comes before it), and hooks after a call are never the gate's to rewrite.
 After a Bash call the guard is given the command the agent asked for
 (`hook::original`: the gate's wrap undone, a script run read back from
 its script), not what ran in its place. The rules are pure functions
@@ -3685,7 +4848,8 @@ change works at once, in running sessions too.
 The settings are the plugin's own (`rush_plugin` settings.json, by its
 manifest's keys), so the hook needs nothing else; `contextguard::rules_of`
 turns them into `Rules`, which carries each rule's number to the pure
-functions (`rules::read`, `rules::bash`, `squeeze::cap`). Unset, or a
+functions (`rules::read`, `rules::bash`, `squeeze::cap`, `rules::lane`,
+`rules::agent_model`). Unset, or a
 value its choices don't allow, is today's number:
 
 | row | key | choices | default |
@@ -3698,9 +4862,12 @@ value its choices don't allow, is today's number:
 | ‧ after | `repeat-after` | 2, 3, 5 in a row | 3 |
 | Trim command output | `squeeze` | on, off | on |
 | ‧ longer than | `squeeze-lines` | 300, 600, 1,200 lines (a third kept at each end) | 600: first and last 200 |
+| ‧ or more than | `squeeze-kb` | 16, 32, 64 KB (a third kept at each end) | 16 KB |
 | Shrink images agents read | `images` | on, off | on |
 | ‧ images cost at most | `image-tokens` | 800, 1,568, 3,000 tokens | 1,568 |
 | ‧ contact sheet after | `sheet-after` | 4, 8, 16 images | 8 |
+| Stop messaging full subagents | `lane-cap` | over 100k, 150k, 250k tokens, off | 150k |
+| Subagents that name no model | `agent-model` | sonnet, off | sonnet |
 
 The numbers that stay constants: a read with no limit covers 2,000 lines
 (Claude Code's Read), a failure's last 12 lines say whether two were the
@@ -3783,17 +4950,33 @@ as once:
 - a line repeated in a row written once with ` (×N)`, where that's
   shorter;
 - past **600 lines**, the first and last **200** kept around `… K lines
-  left out (the whole output: <path>) …`, the whole (squeezed) output in
+  left out (the whole output: <path>) …`; past **32 KB**, a third of
+  that at each end (cut at a line's end where one is near, else inside
+  the line, never inside a character) around `… K lines, N KB, left out
+  (the whole output: <path>) …`. The whole (squeezed) output is in
   `$TMPDIR/rush-output/<tool_use_id>.out.txt` (the session's scratch
   folder), for the agent to read if it needs it.
 
-Never squeezed: output that's a file's own text or a patch, whose exact
-spaces an Edit needs (`cat`, `head`, `tail`, `sed`, `awk`, `nl`, `diff`,
-`jq`, `grep`/`rg`/`ag`, `cut`, `tr`, `printf`…, `git
+Output that's a file's own text or a patch, whose exact spaces an Edit
+needs (`cat`, `head`, `tail`, `sed`, `awk`, `nl`, `diff`, `jq`,
+`grep`/`rg`/`ag`, `cut`, `tr`, `printf`…, `git
 diff/show/blame/cat-file/grep`, `git log -p`, `git stash show`, anywhere
-in the command), an image, output Claude Code already kept in a file
-(`persistedOutputPath`), a background task's, and never a Read: Read
-results are never touched. A squeeze is logged when it saved 1 KB or cut.
+in the command), keeps its bytes: none of the above but the cut, whose
+head and tail are the output's own. Never touched: an image, output
+Claude Code already kept in a file (`persistedOutputPath`), a background
+task's, and a Read: Read results are never touched. A squeeze is logged
+when it saved 1 KB or cut.
+
+Why the cut counts bytes and covers file text (`rush efficiency`, 20–27
+Nov 2026 on the machine rush is worked on: 118,289 Bash results, 346 MB,
+92% of it in subagents): 342 MB came from commands with one of the
+programs above in them, which were then neither squeezed nor cut. Claude
+Code keeps every result to 30,000 characters itself, and 9,274 of the
+11,246 results over 16 KB were under 600 lines, so the line cut never
+reached them. A cut at 32 KB saves almost nothing under Claude Code's
+own limit (one result); at 16 KB it cuts 2,201 results, 10 MB; at 8 KB
+10,475, 52 MB. The bulk is many results of a few KB each (agents reading
+files with `sed -n` and `rg`), which only fewer such calls would save.
 
 Measured (`squeeze::tests::measured_on_fixtures`, testdata/; tokens as
 bytes / 4):
@@ -3896,6 +5079,60 @@ would; the tokens are exact either way, as they follow from the sizes.
 On a standard-tier model (which cuts every image to 1,568 tokens
 itself) the copy saves bytes, not tokens.
 
+**6. No messaging full subagents** (`lane-cap`). Before SendMessage
+(Claude Code's own subagents) or `mcp__rush__agent_send` (one rush
+started), the guard looks up how many tokens the target's newest request
+sent, and past **150k** (as set) refuses: `context-guard: <agent> is at
+<N>k context; every resume re-sends all of it. Start a fresh agent with
+a short brief instead.` A Claude Code subagent is found by `to`, its
+agent id (`<transcript>/subagents/agent-<id>.jsonl`), or the name its
+Agent call gave it (`rules::call_named` in the main transcript, then the
+run whose `.meta.json` names that call); its tokens are the input, cache
+writes and cache reads of the last assistant line in the last 4 MB of its
+transcript (`rules::context_tokens`). A rush agent's are its host's
+`contextTokens` (`<rush home>/sessions/<id>/info.json`), named by its
+`name`. One that can't be found is let through. Logged as `hook-denied`
+with `to` and `tokens`.
+
+**7. Subagents that name no model** (`agent-model`). An Agent (or Task)
+call with no `model`, of a type that would run on the session's model, is
+given `model: "sonnet"`: PreToolUse answers `permissionDecision: allow`
+with `updatedInput` (the call's input with the model added) and
+`additionalContext` `context-guard: this <type> subagent runs on sonnet,
+as the call named no model. Name one (model: "opus") when the work needs
+it.` Logged as `hook-model`. Which types (`hook::agent_type`): Claude
+Code's general-purpose, Plan and claude, no type at all, and a definition
+in `<cwd>/.claude/agents/<type>.md`, `<claude dir>/agents/<type>.md` or a
+plugin's `<claude dir>/plugins/cache/*/<plugin>/*/agents/<name>.md` with
+no `model:` of its own (or `inherit`); a plugin's type whose definition
+isn't found counts too. Left alone: opus, opus-1m, fable, sonnet, haiku
+and Explore, a definition that names its model, and any other type
+(rush's other makers' models, answered by rush), and every call while
+your settings have a deny or ask rule about `Agent` or `Task` (an allow
+would pass it by). The runaway guard's refusal of a new agent comes
+first (`gate_hook`).
+
+### A task list left behind (Rust-only)
+
+Agents make a task list and then work on without it: several tasks "in
+progress" for an hour, done ones never marked. Claude Code's own
+reminder (a system-reminder after the task tools go unused a while)
+names no task and says it may be ignored, and it is; nothing brings the
+list back after a compaction either. rush's host watches the session's
+own tool calls (rush-host `taskwatch.rs`, `Watch::saw`: TodoWrite and
+any harness's plan call for the whole list, TaskCreate and TaskUpdate
+for one task, a subagent's calls left out) and, 25 calls after the list
+was last written or read (`AFTER`) with anything in it not done, tells
+the agent once, as a notice at its next tool call (the inbox, so only a
+harness that takes rush's notices): what the list still says it is in
+the middle of, by name and id, or that nothing is in progress and how
+many aren't done; and that the user reads the list. It says so again
+every 100 calls more (`AGAIN`) while the list stays untouched. A list
+all done, or none, is never mentioned. Each notice is a `tasks-stale`
+event for `rush why`. The prompt's words on the task list are unchanged
+(they are cached). Not yet: the open tasks given back after a
+compaction; a turn that ends with tasks still in progress.
+
 ### What rush adds to an agent's context, word for word (Rust-only)
 
 A provider caches the prompt in order: tools, system prompt, then the
@@ -3940,7 +5177,7 @@ messages and rush's notices (`inbox.rs` `TELL_NOTE`, `NOTICE_NOTE`: a
 view clicked, views gone stale, a stuck command stopped, the gate
 stopping or pausing a run), reminders (their id and times), the away
 check-in, long background tasks, a child agent's answer, revive, retry
-and limit messages, pull request news, room turns, rush's own tools'
+and limit messages, pull request news, rush's own tools'
 results (show, view, spawn_agent, agent_result, remind, contact_sheet), the gate's
 waiting line in a command's output, and the hooks' refusals (runaway
 guard, search guard, watch, context guard), squeezed output, and the
@@ -4047,6 +5284,15 @@ ago into its successor's row (rush_fleet's fold_retired), which shows
 `↻n`; the successor's card names its predecessor, alt+o opening it. The
 handover event carries both conversations (`fromSession`, `toSession`)
 and `cwd`.
+
+## A message goes where it was typed (differs from Go)
+
+Go asked "Looks meant for … ?" before sending a message whose words
+matched another live session's name or newest commits
+(rushmode.go:4722 askMisdirected, misdirect.go). The guess was wrong far
+more often than right, and saying yes sent the message to a session you
+weren't looking at, so it seemed lost. rush sends every message to the
+session it was typed in and never asks; the module is gone.
 
 ## Panics
 
@@ -4335,6 +5581,38 @@ Go rush is gone from the tree; its last version is the `go-final` tag
   a second, 2026-11-02): read on each write 233 → 84 MiB allocated in
   36,866 allocations; read whole and shared each write 6,280,862
   allocations and 2,011 MiB, once a second 661,372 and 303 MiB.
+- Codex's past threads listed (Rust-only, 2026-11-20): a rush view up
+  19 hours sat at 110-120% CPU in `rush_codex::discover::Heads`. Each
+  rush-hosted Codex run a session spawned had its transcript looked up
+  (rush `hosted.rs` hosted_transcript: Codex has no transcript_path, so
+  its `live` and `past` are searched) on every hosted-runs reading, every
+  SPAWN_EVERY (2 s) while the session is busy, and every `past` walked
+  all of `sessions/`, stat'd every rollout under one lock each, spawned
+  up to 8 threads to do it, and read session_index.jsonl again. The heads
+  were kept (by path, time and size), so no rollout was read twice; the
+  walk itself was the cost, times the runs, times the ticks. Now, as
+  rush-claude keeps Claude's, a profile's listing is kept and given as
+  it was for PAST_EVERY (15 s), or until `Discoverer::changed` names
+  something under its home; listed again, only rollouts new or changed
+  since are read (threads only for those), heads of rollouts gone are
+  forgotten, and the index is read again only when it changed.
+  `Codex::past_reads` counts what is read. `cargo bench -p rush-codex
+  --bench past` (3,000 rollouts in 100 day folders, footprint job,
+  macos-latest, 2026-11-20): asked again 18.6 → 0.91 ms (a copy of the
+  listing kept); told of a change, then asked, 26.9 → 22.3 ms, reading
+  no rollout; cold 44 → 51 ms, the same within the runner's noise. A
+  quiet minute was some 30 listings per hosted Codex run; it is now 4 at
+  most a profile, each reading only what changed.
+  2026-11-23, a sample of a view up 25 hours (1 ms, 1,812 samples a
+  thread): the same lookup was still 739 of one `rush-later` thread's
+  1,812 samples, 41% of a core, 318 in `fstatat` under `live` (never
+  kept: seven day folders listed, sorted and stat'd each time), 234
+  listing them and 53 copying `past`'s kept listing; the UI thread sat
+  93% in its wait. `hosted_transcript` now keeps where it found each
+  session (by kind, account and session id; checked with one `exists`),
+  and one found nowhere isn't looked for again for 10 s, so `live` and
+  `past` are walked once a hosted run, not every 2 s. Not measured
+  after: the sampled process was gone.
 - A drawn run's text (`rush_core::text::Span::text`) is a
   `CompactString` (Rust-only): up to 24 bytes held in place, so a glyph,
   a word or a time is made and copied without the heap, and a turn's
@@ -4405,6 +5683,38 @@ Go rush is gone from the tree; its last version is the `go-final` tag
   transcript's 45 runs 20.4 → 0.43 MiB (one written lately, kept read
   on), 1,103 allocations kept; the 221 runs 82.0 → 0.19 MiB in 1,527,
   a peak of 2.7 MiB while reading.
+- A session out of sight lets go of its runs (Rust-only; Go keeps every
+  hostConn for the life of the process; rush-ui-session-core
+  `evict.rs`, `subs.rs` `Runs::evict`). A session's side (`Core::conns`)
+  was never dropped, and with it what it had read of its runs: each
+  agent rush hosted for it, read whole while it shows (`Runs::full`,
+  shared with the reader), every subagent run read whole once Changes
+  was opened (kept after Changes closed), and the runs read on for their
+  numbers while working, frozen as they were once the session was left
+  (the reader reads only for the session shown). Measured with `cargo
+  bench -p rush-ui --bench sessmem` (a counting allocator's live bytes;
+  2026-11-23, Apple silicon): 30 sessions opened in turn, 5 of them
+  5,000 turns with 30 hosted agents and 40 subagents each (two opening
+  Changes), 25 of 40 turns with 2 hosted agents; each hosted agent or
+  subagent 150 reads of 2 KB, 0.5 MiB read whole; a 5,000-turn session
+  19.1 MiB read whole (one view's, bounded: the open one, the one beside
+  the list, pinned tiles, the read-ahead's one). Back on the list, 267.2
+  MiB held: the 280 runs read whole 150.8, the runs read on 107.9 (every
+  run counts as working there: the files are newer than the model's
+  clock), the rest 8.6 (4.2 of it the 30 sessions' sides). Now a sweep
+  on each reading of the list notes the sessions shown and, of those
+  out of sight for `EVICT_AFTER` (5 minutes: going back and forth
+  between a few sessions comes back sooner, and a session with dozens
+  of hosted agents takes a second or more to read them again), lets go
+  of the runs read whole or read on, and the process table: 267.2 → 8.6
+  MiB. What stays is what no transcript gives back: the draft in the
+  box, the outbox and queue, the picks, the views, the runs' numbers and
+  rows, and the run open on the page (`Runs::detail`, one a session,
+  kept with its scroll). Not while a read of its runs is out. Opened
+  again, every run due whole and not held is read at once, and runs read
+  whole for Changes before are read whole again (`Runs::full_again`), so
+  the conversation draws its hosted agents and Changes counts their edits
+  as before (`tests_evict.rs`).
 - `cargo bench -p rush-host --bench list` (`RUSH_REAL=1` for this home,
   read only; its lister follows, never reviving a host): the list's
   loader and a reading of it, the rows' and the loader's retained heap
@@ -4673,6 +5983,40 @@ Found, not done:
   trim sleeps on a thread of its own that a timer could replace (left to
   the work on threads).
 
+## A session named again when its direction changes (Rust-only)
+
+Go named a session once: `name_from`'s first words of its first message,
+swapped for a model's 3 to 5 word title (`title::title`) unless it had
+been renamed meanwhile. A long session drifts from that. Now
+(`server.rs`: `note_said`, `retitle_ask`, `retitle_again`, `take_title`;
+`title.rs`: `retitle`, `again_prompt`, `same_title`):
+
+- The session's saved config remembers the last name a model gave it
+  (`autoTitle`), your latest messages (`titleRecent`, the last 4, each cut
+  to 600 characters), how many came since it was last named
+  (`titleSince`) and, for one named from its first message
+  (`nameFirst`), that message (`titleFirst`). All default when absent, so
+  an older config loads, and they survive the host sleeping. A successor
+  (`emeritus::successor_config`) keeps the name and whose it is, not the
+  messages.
+- `send` counts a message of yours: not another agent's (an exchange),
+  not rush's own notes to carry on after a restart
+  (`revive::is_rush_note`), not the first message again. After every 4
+  (`RETITLE_EVERY`), `Hooks::retitler` (a second hook of the titler's
+  shape, None in tests' quiet hooks) is asked with the title it has, the
+  first message and the latest ones under a second system prompt: reply
+  with the SAME title unless the direction has changed or widened, else a
+  new 3 to 5 word title that covers where it began and where it has gone.
+  The models asked are the ones the first title asks.
+- The answer is taken only when the session's name is still the one the
+  model was asked about, and only when it differs (`same_title`: case,
+  spaces and a full stop aside). Only a name a model gave, or the one
+  made of the first message's words, is ever asked about: a name you set
+  is neither, so it stays, with no call made. A new title is logged as a
+  `retitled` event with `from` and `to`.
+- A session's @handle follows its title, as it did after the first
+  naming. A list sorted by name moves a retitled row.
+
 ## Footprint watch (Rust-only)
 
 `.github/workflows/footprint.yml` measures rush after every push to main,
@@ -4690,7 +6034,8 @@ and 400 stopped rush sessions; RUSH_REAL's real home is never read in CI):
   (a line each: name, kind, value). rush-host `--bench list` on that home
   (retained heap, allocations made and kept), rush-convo `--bench open` on
   its largest transcript (its subagent runs read whole and as the reader
-  follows them), `--bench render` and `--bench follow` (its made-up run),
+  follows them), `--bench render` and `--bench follow` (its made-up run), rush-codex
+  `--bench past` (criterion times, in the log only),
   rush-host's list again with past conversations left out (the menu bar
   feed's reading), rush-ui `--bench frame`
   (bytes and allocations per frame), rush-menubar `tests/retained.rs` and
@@ -4737,6 +6082,35 @@ the `perf-history` branch: `runs/<time>-<commit>.json`, `latest.json`,
 only its summary. Runs on main wait for each other rather than cut one
 short; GitHub keeps one waiting, so two pushes close together are measured
 as one, and the comparison names the commits it spans.
+
+## Removed (Rust-only)
+
+Features taken out, each with no recorded use in 25 days of the event
+log when it went.
+
+- 2026-11-23: seven of the ts plugin's tools: `definition`,
+  `implementation`, `hover`, `callers`, `callees`, `outline` and
+  `find_symbol`. `references`, `diagnostics`, `rename`, `rename_file` and
+  `rush ts status` stay (docs/typescript.md).
+- 2026-11-23: guests in a conversation: `@kimi …` in a session's box
+  and the `ask_guest` tool, with `rush-host`'s `guests` module (the
+  roster, the chat, the write lease and its `rush guests hook`), the
+  guest cards (an exchange of phase `guest`) and `docs/guests.md`. A
+  message that starts with `@name` goes to the session's own agent as
+  typed.
+- 2026-11-23: the `answer_agent` tool, by which a session answered what
+  an agent it started asked to be allowed, and `Info.parentAnswers`. What
+  a child asks is the user's to answer again, on its card in the parent's
+  session or in its own; the caller's wait says it waits on the user, as
+  Go's did (docs/subagents.md).
+- 2026-11-23: rooms and broadcasts: `#room`, `#discuss` (ctrl+] t),
+  `#intervene` and `#broadcast`, the discuss way of sending (ctrl+t now
+  goes round queue, guide and stop & send), room rows in the list, the
+  room panel and verdict card on a session, `rush room` and
+  `docs/room.md`; `rush-room`'s `room`, `driver`, `seen` and `doing`
+  modules. `rush-room` keeps the feed (`rush feed`, `community`) and
+  the @handles. A room's members saved before show as ordinary
+  sessions; the `rooms` folder in rush's home is no longer read.
 
 ## Milestones (full plan: PLAN.md)
 

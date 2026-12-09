@@ -18,11 +18,13 @@ use rush_remote::{Ctx, Peer, Server, Session, StartRequest, load_config, save_co
 use crate::flags::Flags;
 use serde_json::{Value, json};
 
-pub const REMOTE_USAGE: &str = "rush serve [--listen ADDR] [--programs DIR]...
+pub const REMOTE_USAGE: &str = "rush serve [--listen ADDR] [--programs DIR]... [--logins-from-gateway]
         serve this machine's sessions to the web app and to rush elsewhere;
         127.0.0.1:7878 unless remote.json or --listen says. --programs lets a start
         run a program from DIR in place of the agent's own, with an environment
-        of its own. See docs/remote.md.
+        of its own. --logins-from-gateway (or RUSH_LOGINS_FROM_GATEWAY=1): a
+        gateway hands out this machine's logins; rush never renews a sign-in on
+        its own and switches logins itself every 5 minutes. See docs/remote.md.
   rush remote token                    this machine's serve token
   rush remote add NAME URL TOKEN       show another machine's serve here
   rush remote attach NAME              keep NAME's sessions in this machine's rush (list, view, send,
@@ -35,7 +37,7 @@ pub const REMOTE_USAGE: &str = "rush serve [--listen ADDR] [--programs DIR]...
 
 /// Runs rush serve until it's interrupted.
 pub fn serve_cmd(reg: &Registry, args: &[String]) -> Result<(), String> {
-    let mut fs = Flags::new("serve", &["listen"], &[]);
+    let mut fs = Flags::new("serve", &["listen"], &["logins-from-gateway"]);
     fs.multi("programs");
     fs.parse(args)?;
     let mut programs = Vec::new();
@@ -44,6 +46,14 @@ pub fn serve_cmd(reg: &Registry, args: &[String]) -> Result<(), String> {
             return Err("--programs takes a full path".into());
         }
         programs.push(std::path::PathBuf::from(d));
+    }
+    if fs.b("logins-from-gateway") {
+        rush_state::renewal::set_by_gateway(true);
+    }
+    let gateway = rush_state::renewal::by_gateway();
+    if gateway {
+        // Only the gateway renews a sign-in here (POST /api/logins/…/renew).
+        rush_claude::oauth::renew_while(|| false);
     }
     let mut cfg = load_config()?;
     if !fs.s("listen").is_empty() {
@@ -81,6 +91,15 @@ pub fn serve_cmd(reg: &Registry, args: &[String]) -> Result<(), String> {
     );
     let log: rush_remote::expose::Log = Arc::new(Mutex::new(std::io::stderr()));
     let srv = Arc::new(srv);
+    if gateway {
+        // New sessions move to another login as the accounts screen
+        // moves them, whether or not a rush leads.
+        let c = ctx.clone();
+        std::thread::Builder::new()
+            .name("serve-logins".into())
+            .spawn(move || rush_remote::switcher::run(&c, rush_core::usage::EVERY))
+            .map_err(|e| e.to_string())?;
+    }
     let sshd: rush_remote::expose::Up = {
         let (s, log) = (srv.clone(), log.clone());
         Arc::new(move |c: &Ctx| s.serve_ssh(c, &log))

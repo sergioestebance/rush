@@ -57,6 +57,35 @@ server in front of those hosts. This is the simpler plan that replaced
     down) aren't carried. A session without subagents replays as before.
     `task_started` says the task that started it in `Parent` when another
     did (left out when none).
+  - `GET /api/sessions/{id}/events/before?cursor=…&limit=…` pages the stream's history
+    back: one page a call, each page's events oldest first (the app sets them
+    above the seam it cut at), the answer carrying the next cursor and whether
+    there's more. The first pull has no cursor. A cursor is `<end>-<at>` — two
+    byte lengths into the transcript — while the adapter has a history window
+    (Claude Code, Codex); without one it is `<drop>`, a count of the newest
+    events to skip, which follows appends but not rewrites: a transcript that
+    shrank under a byte cursor answers `{"reset":true}`, and the app asks for
+    the stream again. A cursor can't reach inside a line, so a page overruns
+    its limit rather than split one.
+  - `GET /api/sessions/{id}/overview` is a session's numbers read from its
+    whole transcript: turns (with each one's cost), the model and cwd, tokens
+    in and out with cache reads and writes, the context it holds and its
+    window (the transcript's, else the one its agent runs the model with),
+    what it has spent, its models with what each has cost, and its tools by
+    count.
+  - `GET /api/sessions/{id}/subagents` lists them as they sit beside the
+    transcript (type, description, model, the call that spawned them, depth,
+    born), each with what it last said, and
+    `GET /api/sessions/{id}/subagents/{sub}/events` pages a subagent's own
+    transcript back like the session's.
+  - `GET /api/feed` serves rush's shared local board (`rush feed list`)
+    whole — threads with their messages, each author backfilled with the
+    project its session says when the chirp didn't carry one — and whether
+    the feed is on. `POST /api/feed` posts as You: `{"op":"post","text":…}`
+    (the first line is the title), `{"op":"reply","id":…,"text":…}` and
+    `{"op":"resolve","id":…,"resolve":bool}`; mentions are kept by their ids
+    as the CLI keeps them, and a feed that's off answers 400 (the user turns
+    it on with `#feed on`).
   - `POST /api/sessions/{id}/op` sends one host op from an allowlist: send,
     allow/deny, interrupt, stop, model/effort/mode, stop_task, background,
     queue ops, away/back, limit (carry on at the reset or not), context,
@@ -144,14 +173,46 @@ server in front of those hosts. This is the simpler plan that replaced
   rush's own look (one monospace face, its colours from `internal/ui/style.go`,
   dark and light). Its CSS is Tailwind, built from `webstyle/app.css` by
   `go generate ./internal/remote` (which installs Tailwind 4 in a scratch
-  folder) and committed, so `go install` needs no Node. Routes are the hash
-  alone (`#/`, `#/s/<machine>/<id>`, `#/new`, `#/devices`); each screen is a
-  scope whose streams and timers end when you leave it, and whose late
-  answers are dropped, so nothing draws over the screen you're on. Lists
-  update their rows in place. The session list comes from
-  `GET /api/sessions/stream` (SSE: the list when it changes, a keepalive every
-  15s, and first the browser's own device id); a peer without it is polled.
-  It also serves a PWA manifest and a service worker.
+  folder) and committed, so `go install` needs no Node; styles the Tailwind
+  build has no class for are hand-written after it, in its variables. Routes
+  are the hash alone (`#/`, `#/s/<machine>/<id>`, `#/new`, `#/devices`,
+  `#/fleet`); each screen is a scope whose streams and timers end when you
+  leave it, and whose late answers are dropped, so nothing draws over the
+  screen you're on. Lists update their rows in place, keyed by id. The
+  session list comes from `GET /api/sessions/stream` (SSE: the list when it
+  changes, a keepalive every 15s, and first the browser's own device id); a
+  peer without it is polled. It also serves a PWA manifest and a service
+  worker.
+  - A conversation pages its history back as you scroll up (the endpoint
+    above), keeps only a window of it in the DOM, and draws what a turn
+    holds as the TUI does: tool calls with their arguments and output,
+    files read and edited (a diff), todos, thinking, plans, subagent
+    spawns, questions and their answers.
+  - A session carries tabs beside its conversation: its **subagents** (each
+    one's status, model and activity, its own conversation a sheet away),
+    its **shells** (its tasks and background commands, to stop or read),
+    its **changes** (the working tree, as the changes sheet), and an
+    **overview** (the endpoint above, drawn as bars, tables and money).
+    Switching tabs keeps the session's stream running underneath and its
+    scroll position; the route is `#/s/<machine>/<id>/<tab>`.
+  - Every list of sessions (home, the sidebar, the fleet) draws the same
+    rows: a rule per state (needs you, working, idle, asleep, stopped) with
+    its count and spend, each session newest first with what it needs or is
+    doing, and the runs it spawned (`meta.spawnedBy`) nested under it with a
+    count of those at work.
+  - On a wide screen (1100px and up) a session keeps the machine's list
+    beside it, the one you're in marked, kept current from
+    `/api/sessions/stream`.
+  - **The fleet** (`#/fleet`) is the dashboard over every machine: counts
+    of what needs you, what's working, runs working, idle and the spend;
+    then every peer's sessions (through the hub's `/m/<name>` proxy) in one
+    list by state, each named with its machine when there's more than one;
+    and this machine's feed — threads with replies and resolving, a chirp to
+    post when the feed is on. Wide, the feed sits beside the sessions;
+    narrow, it's a tab.
+  - The page's Content-Security-Policy allows no inline styles: what's
+    sized at run time (the context bar, the composer's height) is set
+    through the CSSOM, and the rest are classes in `app.css`.
 - **Native terminal, two ways.** `rush session --on <name> list|start|send|interrupt|stop|info|watch`
   goes over HTTP; `<name>` is a peer in `remote.json` (`rush remote add`), or `self`.
   `list --others` lists sessions Rush didn't start there, and `start --resume SESSION`
@@ -224,6 +285,103 @@ server in front of those hosts. This is the simpler plan that replaced
 - **Notifications.** The browser subscribes with Web Push (VAPID). The hub sends
   a short notice when an agent asks for approval, asks a question, or fails. The
   notice says which agent, never what it asked.
+
+## Logins (a gateway that hands logins out across machines)
+
+`rush serve` has a login API for a gateway (ACME's, say) that keeps a set
+of Claude Code logins and Codex accounts and hands them out to several
+machines. Every route is under the bearer token; a request that came in
+with the browser's cookie gets a 403, and so does one forwarded by a hub
+(`/m/<peer>/api/logins…`). Bodies and answers are JSON, camelCase.
+
+A login as listed (`L`):
+
+```json
+{"provider": "claude", "id": "<account uuid>", "address": "me@acme.example",
+ "plan": "Max", "inUse": true, "signedOut": false,
+ "usage": {"usedPercent": 42, "resetsAt": 1767225600000}, "version": 1767225600000}
+```
+
+- Claude: `id` is the account's uuid (`logins[].id`), `version` the sign-in's
+  `claudeAiOauth.expiresAt`. Codex: `id` is the account id (`signIns[].id`:
+  `tokens.account_id`, or `apikey-<8 hex>`), `version` auth.json's
+  `last_refresh` as unix ms (0 when absent).
+- `plan` is the sign-in's plan, capitalised; `""` when unknown.
+- `usage` is the fuller of the 5-hour and weekly windows of the last reading
+  rush keeps (`usage.json`, `quotas.json`), with that window's reset; `null`
+  when none is known.
+- `inUse`: the login new sessions of its provider run on, on this machine.
+- `signedOut`: no sign-in with a refresh token, one Anthropic or OpenAI
+  refused (revoked) this run, or the last reading said it isn't signed in.
+
+A login's sign-in is read where it's freshest: for Claude, `~/.claude`
+when it's signed in as the login, else the login's home folder once it has
+one (`home.rs`: the home is the source of truth once it took the sign-in),
+else the vault; for Codex, `CODEX_HOME`'s auth.json while it's the account
+in use, else the vault.
+
+- `GET /api/logins` → `{"logins": [L…], "canAdd": {"claude": true, "codex": bool}}`;
+  `codex` is true only when a `codex` program is found as rush finds it.
+- `GET /api/logins/{provider}/{id}/credentials` →
+  `{"version": ms, "credentials": {…}, "entry": {…}}`: the secret as stored
+  (Claude's whole credentials JSON, Codex's whole auth.json) and the config
+  entry (`Login` / `SignIn`). 404 when unknown.
+- `PUT /api/logins/{provider}/{id}/credentials` with the same object → kept
+  only when `version` is newer than the one held, or the login is new, or
+  the one held is signed out: the config entry is upserted and the vault
+  written, and the live copy too (Claude: the folder holding it, under the
+  vault's lock and Claude Code's `.oauth_refresh.lock`, the folder's MCP
+  logins kept; Codex: `CODEX_HOME`'s auth.json when it's the account in use).
+  Answers `{"kept": bool, "version": <held after>}`; the same PUT twice
+  answers `kept: false`. 400 for an unknown provider, an id that isn't
+  `A-Z a-z 0-9 - _ . @ +` (200 at most), credentials with no refresh token
+  (or for Codex another account's, or no API key either), a `version` that
+  isn't the credentials' own, or an entry whose id isn't the path's.
+- `DELETE /api/logins/{provider}/{id}` → 204, also when it's gone already:
+  the config entry, the vault's copy and (Claude) its home go. When it was
+  the login in use, new sessions move to another of the provider first.
+- `POST /api/logins/{provider}/{id}/use` → 204: new sessions run on it, as
+  the accounts screen's switch makes them; running ones follow as rush
+  already moves them. 404 unknown, 409 when it can't be switched to.
+- `POST /api/logins/{provider}/{id}/renew` → `{"version": ms}`: refreshed
+  now, whatever rush's own checks say, under the vault's lock (and Claude
+  Code's refresh lock on the folder holding it); the folder and the vault
+  get the new one. 409 `{"error": "revoked"}` when the refresh token was
+  refused (the login reads `signedOut` after), 409 `not signed in`, 502 for
+  any other failure.
+- Adding a Claude login, Claude Code's manual-code flow:
+  `POST /api/logins/claude/start` → `{"flow": id, "url": …}`, the page to
+  sign in on (PKCE, S256); then `POST /api/logins/claude/finish` with
+  `{"flow": id, "code": "<code>#<state>"}` (a bare code too) → `{"login": L}`.
+  The code is exchanged at Claude Code's token endpoint, the account read
+  from Anthropic's profile, and the sign-in kept as the accounts screen
+  keeps one (a folder of its own, then the vault, then `logins`). A refused
+  code is a 400 with a short reason, never a token; an unknown or expired
+  flow a 404.
+- Adding a Codex account: `POST /api/logins/codex/start` →
+  `{"flow": id, "url": …, "code": …}` from `codex login --device-auth` run
+  in a scratch `CODEX_HOME` that keeps its sign-in in a file; 409
+  `codex is not installed on this machine` without codex. Then
+  `GET /api/logins/flows/{flow}` → `{"state": "waiting"|"done"|"failed",
+  "login": L, "error": …}`; once codex ends well its auth.json goes into the
+  vault and `signIns` as the accounts screen's add puts it.
+- A flow lasts 15 minutes; then it's gone, and a codex still waiting is
+  killed.
+
+`rush serve --logins-from-gateway` (or `RUSH_LOGINS_FROM_GATEWAY=1` in any
+rush's environment) is for such a machine. Rush never renews a sign-in on
+its own there: no usage reading, switch or keep-fresh does, only the renew
+route, which the gateway calls while it holds its lock across machines (two
+machines refreshing one sign-in each revoke the other's). Serve reads every
+login's usage every 5 minutes and moves new sessions to another login by
+the accounts screen's rule (at 95% or a limit, at most once in 10 minutes,
+the default profile's `atLimit`/`switchOnLimit` honoured), whether or not
+any rush leads. A Claude session on a stored login's home, and a Codex
+session on a stored ChatGPT account, start without
+`CLAUDE_CODE_OAUTH_TOKEN`/`ANTHROPIC_AUTH_TOKEN` and
+`OPENAI_API_KEY`/`CODEX_API_KEY`, so a token serve was started with can't
+sign them in as someone else; with no stored login they're left as they are.
+Without the flag serve behaves as before.
 
 ## Safety boundaries
 
@@ -377,3 +535,59 @@ and the attached session's changes view in a real TUI (tested through
 on attached sessions answer "isn't available"; the attached view's list doesn't
 show sessions Rush didn't start; notifications poll every 4s; peers that are
 offline are skipped.
+
+## The rich web app (Rust port, 2026-11-15)
+
+Four things the port added to the app, each behind the same token:
+
+1. **History pages back.** The stream still opens with its tail and a `cut`;
+   scrolling near the top pulls `events/before` pages (the endpoint above)
+   and sets them above the seam, keeping only a window of the conversation
+   in the DOM. A `reset` answer (the transcript shrank under a byte cursor)
+   sends the app back to the stream.
+2. **The conversation draws what a turn holds** — calls with arguments and
+   output, diffs, todos, thinking, questions — as the TUI draws them.
+3. **A session has tabs**: subagents (each with its own conversation a
+   sheet away), shells (tasks and background commands), changes, overview.
+4. **The fleet** (`#/fleet`): every peer's sessions beside the feed.
+
+Tested (`crates/rush-remote/src/tests_server.rs`, table-driven through the
+handler): pages back under both cursors — the byte cursor through line
+boundaries, the count cursor through appends, a shrunk transcript answering
+`reset`, a bad cursor 400; a page's events come oldest-first *within* the
+page while the pages themselves arrive newest-block-first, so a test's
+bookkeeping reverses the page order, not the concatenation. The tabs:
+overview read from a transcript whose turn ends say what the session had
+spent (a turn's own slice is the difference), subagents listed with their
+last words, their own events paged, unknown ones 404, each behind the
+token. The feed: an empty board with the feed off, posting refused while
+off, then a chirp, a reply and a resolve as You through the state config's
+switch, and every malformed post 400.
+
+## Open questions
+
+- **The fleet's feed is one machine's.** The fleet screen spans every
+  peer's sessions, but its feed pane reads the board of the serve you
+  opened — each machine's board is its own (`rush-room` keeps one per
+  home), and nothing merges them. Right thing or not: should the fleet
+  ask each machine and interleave the boards, or is one board the point
+  (agents you share a home with)? Left as one machine's for now, the
+  simplest reading of "the feed" on a phone.
+- **No framework.** The app stays hand-written JS on purpose — no Node at
+  install, assets embedded, keyed in-place updates and manual windowing
+  already written. If the app outgrows that, the first thing to try is a
+  vendored Preact + htm (about 11 KB, no build step), not React or Svelte.
+- **Live-tried, and not.** None of the four was driven against a real
+  `rush serve`: CI builds a binary artifact only for pushes to main, so a
+  branch has nothing to run, and local builds are off (CLAUDE.md). They
+  are covered by the handler tests above, and the app's JS only by
+  `node --check` — the fixture harness that drove the Go app in a real
+  browser (`testdata/controls.js`) has no Rust-port counterpart yet;
+  bringing it over is its own piece of work. A throwaway-home fixture
+  for that harness is drafted at `crates/rush-remote/testdata/mkfixture.py`
+  (a claude transcript with calls, todos and a subagent, the feed on),
+  waiting for a binary to serve it.
+- **`?full=1` and the paged history are two doors to the same room.** The
+  stream's whole-history mode is what *Show earlier* used; the app now
+  pages instead, but `rush remote attach` still asks for `full`. Whether
+  `full` should go (and attach page too) is open; both work today.

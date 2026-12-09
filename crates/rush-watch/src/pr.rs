@@ -3,7 +3,7 @@
 //! Ported from internal/watch/pr.go.
 
 use std::cell::Cell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::LazyLock;
 use std::time::Duration;
@@ -15,6 +15,7 @@ use serde_json::{Map, Value, json};
 
 use crate::gh::{self, Error};
 use crate::go::{clip, duration, quote, round, round_to, short};
+use crate::limit::{self, Patience, Waited};
 use crate::live;
 
 /// One check on a pull request's head commit: a check run, or a commit
@@ -31,6 +32,10 @@ pub struct Check {
     pub actions: bool,
     /// What it says of itself: its output's title, a status's description.
     pub note: String,
+    /// When it started and finished, zero before it has (a status has
+    /// neither). Rust-only: for the times on rush's task row.
+    pub started: Time,
+    pub ended: Time,
 }
 
 impl Check {
@@ -151,6 +156,10 @@ pub fn fetch(repo: &str, n: i64, fresh: Duration) -> (Result<PR, Error>, i64) {
         app: App,
         #[serde(default, deserialize_with = "nd")]
         output: Output,
+        #[serde(default, deserialize_with = "crate::gh::time_or_zero")]
+        started_at: Time,
+        #[serde(default, deserialize_with = "crate::gh::time_or_zero")]
+        completed_at: Time,
     }
     #[derive(Deserialize)]
     struct Runs {
@@ -172,6 +181,8 @@ pub fn fetch(repo: &str, n: i64, fresh: Duration) -> (Result<PR, Error>, i64) {
             url: r.html_url,
             actions: r.app.slug == "github-actions",
             note: r.output.title,
+            started: r.started_at,
+            ended: r.completed_at,
         });
     }
     #[derive(Deserialize)]
@@ -208,6 +219,7 @@ pub fn fetch(repo: &str, n: i64, fresh: Duration) -> (Result<PR, Error>, i64) {
             url: s.target_url,
             actions: false,
             note: s.description,
+            ..Default::default()
         });
     }
     (Ok(p), remaining.get())
@@ -312,9 +324,19 @@ pub struct Options<'a> {
     pub log: Option<LogFn<'a>>,
     /// Whether to stop: Go's ctx.Err() != nil. Unset, a signal stops it.
     pub stopped: Option<StoppedFn<'a>>,
+    /// When GitHub's spent rate limit resets, if it is: unset, what every
+    /// watcher shares (gh::limited_until).
+    pub limited: Option<crate::run::LimitFn<'a>>,
 }
 
 impl Options<'_> {
+    fn limited(&self) -> Option<Time> {
+        match &self.limited {
+            Some(f) => f(),
+            None => gh::limited_until(),
+        }
+    }
+
     fn say(&self, s: &str) {
         if let Some(f) = &self.say {
             f(s)
@@ -369,14 +391,23 @@ impl Options<'_> {
 const NO_CHECKS_AFTER: Duration = Duration::from_secs(3 * 60);
 
 /// How long to wait before asking again, a watch since long: often at
-/// first, less as the wait grows, and much less when the user's rate limit
-/// runs low.
+/// first, less as the wait grows, and less again as the user's rate limit
+/// is spent. Not Go's two floors alone: every watcher on the machine
+/// spends the one hourly budget, and twenty of them at 15 seconds spent
+/// all of it, so each slows as the budget goes (twice as slow under half
+/// of it, four times under a fifth) and the hour's last asks are kept
+/// for whoever is still waiting.
 pub fn interval(since: Duration, remaining: i64) -> Duration {
     let mut d = Duration::from_secs(15);
     if since >= Duration::from_secs(15 * 60) {
         d = Duration::from_secs(60);
     } else if since >= Duration::from_secs(5 * 60) {
         d = Duration::from_secs(30);
+    }
+    if (0..LOW).contains(&remaining) {
+        d *= 4;
+    } else if (0..HALF).contains(&remaining) {
+        d *= 2;
     }
     if (0..100).contains(&remaining) {
         d = d.max(Duration::from_secs(5 * 60));
@@ -385,6 +416,11 @@ pub fn interval(since: Duration, remaining: i64) -> Duration {
     }
     d
 }
+
+/// Half of GitHub's 5000 asks an hour, and a fifth: under each a watch
+/// asks less often.
+const HALF: i64 = 2500;
+const LOW: i64 = 1000;
 
 fn since(now: Time, start: Time) -> Duration {
     Duration::from_nanos(now.sub_nanos(start).clamp(0, u64::MAX as i128) as u64)
@@ -405,6 +441,7 @@ pub fn watch_pr(o: &Options) -> i32 {
         remaining: -1,
         last: None,
         why: String::new(),
+        notes: HashMap::new(),
     };
     o.log(
         "watch-pr",
@@ -414,6 +451,23 @@ pub fn watch_pr(o: &Options) -> i32 {
         ),
     );
     let code = watching(o, start, &mut run);
+    if !o.task.is_empty() {
+        // Kept a while, for rush to draw how it went.
+        let now = o.now();
+        let mut l = live::live(
+            o,
+            &o.task,
+            start,
+            run.last.as_ref(),
+            now,
+            Time::default(),
+            false,
+            &run.notes,
+        );
+        l.ended = now;
+        l.outcome = live::outcome_of(code, &run.why);
+        live::save_ended(&l);
+    }
     let mut f = fields(json!({"repo": o.repo, "pr": o.number, "code": code,
         "after": duration(round_to(since(o.now(), start), Duration::from_secs(1))),
         "remaining": run.remaining}));
@@ -443,18 +497,38 @@ pub fn watch_pr(o: &Options) -> i32 {
     code
 }
 
+/// Reads why each check of p that failed did, once a check, from its
+/// job's log's first cause: for the task row (Rust-only).
+fn note_failures(o: &Options, p: &PR, notes: &mut HashMap<i64, String>) {
+    for c in &p.checks {
+        if c.state != "failed" || !c.actions || c.id == 0 || notes.contains_key(&c.id) {
+            continue;
+        }
+        let why = o
+            .logs(c.id)
+            .map(|b| live::first_cause(&String::from_utf8_lossy(&b)))
+            .unwrap_or_default();
+        notes.insert(c.id, why);
+    }
+}
+
 /// What a watch keeps for its last line in the log.
 struct Run {
     remaining: i64,
     /// The last answer, for the log.
     last: Option<PR>,
     why: String,
+    /// Each failed check's first cause, read once, for its Live.
+    notes: HashMap<i64, String>,
 }
 
 fn watching(o: &Options, start: Time, run: &mut Run) -> i32 {
     let mut prev: Option<PR> = None;
     let mut fails = 0;
     let mut limited = false;
+    // Looks in a row GitHub said it's limited, and the resume time last said.
+    let mut strikes = 0;
+    let mut said_for: Option<Time> = None;
     let mut asked = Time::default();
     // When its checks should be done, and the head commit that was for.
     let (mut expect, mut expected_for) = (Time::default(), String::new());
@@ -467,6 +541,8 @@ fn watching(o: &Options, start: Time, run: &mut Run) -> i32 {
             run.why = "stopped".into();
             return EXIT_ERROR;
         }
+        // How long to wait for a spent limit, when it is.
+        let mut spent: Option<Duration> = None;
         match res {
             Err(Error::Limited) => {
                 run.remaining = 0;
@@ -478,6 +554,22 @@ fn watching(o: &Options, start: Time, run: &mut Run) -> i32 {
                             "why": Error::Limited.to_string()})),
                     );
                 }
+                // Waits it out, and says so once: a spent limit isn't a
+                // failure, unless it resets after the timeout.
+                let now = o.now();
+                let wait = limit::wait_for(o.limited(), now, strikes);
+                strikes += 1;
+                let resume = now + wait;
+                if !o.timeout.is_zero() && since(resume, start) > o.timeout {
+                    o.say(&limit::timed_out_line(resume.local(), now, o.timeout));
+                    run.why = "timed out".into();
+                    return EXIT_TIMED_OUT;
+                }
+                if said_for.is_none_or(|s| since(resume, s) > Duration::from_secs(30)) {
+                    said_for = Some(resume);
+                    o.say(&limit::waiting_line(resume.local(), now));
+                }
+                spent = Some(wait);
             }
             Err(err) => {
                 // A blip is asked again; three in a row end it.
@@ -491,8 +583,13 @@ fn watching(o: &Options, start: Time, run: &mut Run) -> i32 {
             Ok(p) => {
                 fails = 0;
                 limited = false;
+                strikes = 0;
+                said_for = None;
                 asked = o.now();
                 run.last = Some(p.clone());
+                if !o.task.is_empty() {
+                    note_failures(o, &p, &mut run.notes);
+                }
                 if let Some(f) = &o.expect
                     && !p.head.is_empty()
                     && p.head != expected_for
@@ -508,7 +605,7 @@ fn watching(o: &Options, start: Time, run: &mut Run) -> i32 {
             }
         }
         let gone = since(o.now(), start);
-        let wait = interval(gone, run.remaining);
+        let wait = spent.unwrap_or_else(|| interval(gone, run.remaining));
         let mut l = live::live(
             o,
             &o.task,
@@ -517,6 +614,7 @@ fn watching(o: &Options, start: Time, run: &mut Run) -> i32 {
             asked,
             o.now() + wait,
             limited,
+            &run.notes,
         );
         l.expect = expect;
         live::save_live(&l);
@@ -867,6 +965,38 @@ fn atoi(s: &str) -> Option<i64> {
 /// repository), owner/name#number, a pull request's URL, or "" for the
 /// pull request of dir's branch.
 pub fn resolve(dir: &Path, what: &str) -> Result<(String, i64), String> {
+    resolve_with(dir, what, &Patience::none()).map_err(|e| e.to_string())
+}
+
+/// What stopped a name being resolved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Unresolved {
+    /// It can't be: why.
+    Failed(String),
+    /// GitHub's rate limit resets after the timeout: what to say.
+    TimedOut(String),
+}
+
+impl std::fmt::Display for Unresolved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Unresolved::Failed(s) | Unresolved::TimedOut(s) => f.write_str(s),
+        }
+    }
+}
+
+impl Unresolved {
+    pub(crate) fn of(w: Waited) -> Unresolved {
+        match w {
+            Waited::Err(e) => Unresolved::Failed(e.to_string()),
+            Waited::TimedOut(s) => Unresolved::TimedOut(s),
+            Waited::Stopped => Unresolved::Failed("stopped".into()),
+        }
+    }
+}
+
+/// [`resolve`], waiting out GitHub's rate limit as patience says.
+pub fn resolve_with(dir: &Path, what: &str, p: &Patience) -> Result<(String, i64), Unresolved> {
     let what = what.trim();
     if let Some(m) = PR_URL.captures(what) {
         return Ok((m[1].to_string(), atoi(&m[2]).unwrap_or(0)));
@@ -876,16 +1006,21 @@ pub fn resolve(dir: &Path, what: &str) -> Result<(String, i64), String> {
     {
         return match atoi(num) {
             Some(n) if n > 0 => Ok((repo.to_string(), n)),
-            _ => Err(format!("{} isn't a pull request", quote(what))),
+            _ => Err(Unresolved::Failed(format!(
+                "{} isn't a pull request",
+                quote(what)
+            ))),
         };
     }
-    let gh = |args: &[&str]| -> Result<String, String> {
-        let out = gh::run(Some(dir), args);
+    let gh = |args: &[&str]| -> Result<String, Unresolved> {
+        let out = p
+            .call(|| gh::run_checked(Some(dir), args))
+            .map_err(Unresolved::of)?;
         match &out.err {
-            Some(e @ rush_gh::ghpr::RunError::Exit { .. }) => {
-                Err(gh::gh_error(0, &[], &out.stderr, Some(e)).to_string())
-            }
-            Some(e) => Err(e.to_string()),
+            Some(e @ rush_gh::ghpr::RunError::Exit { .. }) => Err(Unresolved::Failed(
+                gh::gh_error(0, &[], &out.stderr, Some(e)).to_string(),
+            )),
+            Some(e) => Err(Unresolved::Failed(e.to_string())),
             None => Ok(String::from_utf8_lossy(&out.stdout).trim().to_string()),
         }
     };
@@ -894,10 +1029,10 @@ pub fn resolve(dir: &Path, what: &str) -> Result<(String, i64), String> {
         match atoi(what.strip_prefix('#').unwrap_or(what)) {
             Some(v) if v > 0 => n = v,
             _ => {
-                return Err(format!(
+                return Err(Unresolved::Failed(format!(
                     "{} isn't a pull request: give its number, owner/name#number or its URL",
                     quote(what)
-                ));
+                )));
             }
         }
     }
@@ -910,9 +1045,15 @@ pub fn resolve(dir: &Path, what: &str) -> Result<(String, i64), String> {
         ".nameWithOwner",
     ])?;
     if n == 0 {
-        let s = gh(&["pr", "view", "--json", "number", "--jq", ".number"])
-            .map_err(|e| format!("no pull request for this branch: {e}"))?;
-        n = atoi(&s).ok_or_else(|| "no pull request for this branch".to_string())?;
+        let s =
+            gh(&["pr", "view", "--json", "number", "--jq", ".number"]).map_err(|e| match e {
+                Unresolved::Failed(e) => {
+                    Unresolved::Failed(format!("no pull request for this branch: {e}"))
+                }
+                e => e,
+            })?;
+        n = atoi(&s)
+            .ok_or_else(|| Unresolved::Failed("no pull request for this branch".to_string()))?;
     }
     Ok((repo, n))
 }

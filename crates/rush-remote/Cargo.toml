@@ -13,8 +13,14 @@ rush-state.workspace = true
 rush-events.workspace = true
 rush-sys.workspace = true
 rush-host = { path = "../rush-host" }
+rush-room = { path = "../rush-room" }
 rush-plugin = { path = "../rush-plugin" }
 rush-bundled = { path = "../rush-bundled" }
+# The login API: Claude Code's logins and Codex's accounts, and which one
+# new sessions move to (logins.rs, switcher.rs).
+rush-claude.workspace = true
+rush-codex = { path = "../rush-codex" }
+rush-fleet.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 base64.workspace = true
@@ -25,8 +31,6 @@ ring = "0.17"
 
 [dev-dependencies]
 rush-testenv = { path = "../rush-testenv" }
-# Its transcripts, for the replay of a session's subagents.
-rush-claude.workspace = true
 tempfile.workspace = true
 
 [[test]]

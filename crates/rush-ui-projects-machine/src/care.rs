@@ -1,6 +1,7 @@
 //! Disk and memory: a cleanup agent, offered when they run low. Plain code
 //! watches the free disk and the memory pressure; when either passes what
-//! Settings › Disk and memory says, rush asks whether to start a cleanup
+//! Settings › Disk ("Offer a cleanup when disk is under") or General's
+//! Memory says, rush asks whether to start a cleanup
 //! agent, and no agent runs until you say yes. Go: internal/ui/
 //! machinecare.go (careReason :48, watchMachine :67, short :125,
 //! careSheet :164, reads :179, andList :188, body :197, key :234, pick
@@ -15,7 +16,8 @@
 //! plugin, with why in its meta, so the list says so and finds it again
 //! after a reload. Once its turn is over and has settled, the watch marks
 //! it done, stops its host and says so (watchMachine :80-115): only in
-//! the rush that leads.
+//! the rush that leads. Its research mode, Settings › Disk's Research
+//! now, is research.rs: it proposes rules and removes nothing.
 
 use rush_core::text::Line;
 use rush_core::time::Ms;
@@ -164,8 +166,26 @@ pub fn finished_care(m: &mut Model, now: Ms) -> (Vec<rush_core::agent::Agent>, b
 
 /// Each finished cleanup agent marked done, its host stopped (its report
 /// stays, and a message resumes it), and said (watchMachine :100-115).
+/// Beyond Go: what it proposes (its plan's caches, its research's rules)
+/// is taken in first, off the UI, and said (research.rs take_in).
 pub fn end_care(m: &mut Model, done: Vec<rush_core::agent::Agent>) {
     for a in done {
+        let (id, now) = (a.job.id.clone(), m.now);
+        if !id.is_empty() {
+            m.later(
+                move || super::research::take_in(&id, now),
+                |m, (learned, research, errs)| {
+                    for e in errs {
+                        m.fail(&e);
+                    }
+                    let w = super::research::proposed_words(learned, research.as_ref());
+                    if !w.is_empty() {
+                        m.news(&w, "");
+                    }
+                    Out::Draw
+                },
+            );
+        }
         if rush_core::dryrun::would(
             "stop-cleanup-agent",
             &a.key,
@@ -324,6 +344,8 @@ pub fn watch_machine(m: &mut Model) {
                 c.pressed_since = now;
             }
             super::dire::watch_dire(m, d.free, d.total);
+            super::diskauto::watch_disk(m, d.free);
+            super::quiet::watch_quiet(m);
             let c = m.kept::<Care>();
             if c.busy
                 || now - c.started < CARE_WARMUP
@@ -537,12 +559,12 @@ impl CareSheet {
         let short = self.short.clone();
         // What rush's own rules decide, measured beside the rest: the agent
         // is told, and looks only at what they can't.
-        let (wts, free) = super::clean::survey_paths(m);
+        let (wts, free, between) = super::clean::survey_paths(m);
         let (now, frozen) = (m.now, data(m).frozen);
         m.later(
             move || {
                 let survey = (!frozen).then(|| {
-                    std::thread::spawn(move || super::clean::survey_all(&wts, &free, now))
+                    std::thread::spawn(move || super::clean::survey_all(&wts, &free, &between, now))
                 });
                 let st = care_start(scan, care_reports, CARE_SCAN_WAIT);
                 (st, survey.and_then(|h| h.join().ok()))
@@ -755,7 +777,7 @@ impl Sheet for CareSheet {
             (
                 format!(
                     "{noticed}Clean up now opens rush's own list, with no agent: worktrees that can go, done sessions' scratch, \
-                     and caches that rebuild themselves (ones rush knows, and ones cleanup agents' plans taught it), ticked for you to confirm. \
+                     and caches that rebuild themselves (ones rush knows, and ones you accepted in Settings › Disk), ticked for you to confirm. \
                      A cleanup agent can look at {reads}, \
                      deleting nothing, and propose a list of what can go without losing work (a worktree only once it's committed and pushed) \
                      and what holds memory that nobody works in, with each path, its size and why, for you to approve: all, some or none. \
@@ -904,6 +926,10 @@ pub fn care_known_with(m: &Model, out: &mut Vec<String>, mem_level: i32) {
         );
         if !t.reason.is_empty() {
             l += &format!(" ({})", t.reason);
+        }
+        if !w.targets.is_empty() {
+            // Its size counts them; removing it through rush removes them.
+            l += &format!(" · its cargo targets outside it: {}", w.targets.join(", "));
         }
         if running(m, &w.agents).is_some() {
             l += " · an agent is working in it now";
@@ -1095,7 +1121,7 @@ pub fn ago(d: Ms) -> String {
 
 /// Asks every plugin that provides cleanup.report for what it knows; one
 /// that can't answer is left out. Off the UI.
-fn care_reports() -> Vec<CleanupReport> {
+pub(crate) fn care_reports() -> Vec<CleanupReport> {
     let ctx = Ctx::background().with_timeout(SERVICE_TIMEOUT + std::time::Duration::from_secs(5));
     let answers = rush_plugin::ask_service(&ctx, SERVICE_CLEANUP_REPORT).unwrap_or_default();
     answers
@@ -1130,8 +1156,8 @@ pub fn care_prompt(
     b += CARE_PHASES;
     b += "\nWhat may be in your plan:
 - A worktree only when it's SAFE or NOISE-ONLY below, or git shows nothing uncommitted, unpushed or unmerged in it. SAFE is safe even when git calls its branch unmerged: rush found its pull request merged (a squash merge). A CACHE-ONLY one stays; only its build caches may go. It goes with git worktree remove, its branch kept. Never one an agent is working in, or a repository's main checkout.
-- What agents left in /tmp or outside their projects only when it's marked safe, or nothing has touched it for days and nothing running uses it.
-- Rush's scratch folders (each session's $TMPDIR, listed below): a done session's; a stopped one's only once nothing has touched it for days, as it may be resumed; a running one's never. What's in rush's scratch folders but no session's once nothing has touched it for days and no running session uses it (none whose id starts its name). What's in them, never the folders that hold them: rush's tmp folder and each project's folder in it.
+- What agents left in /tmp (but rush's scratch root there, below) or outside their projects only when it's marked safe, or nothing has touched it for days and nothing running uses it.
+- Rush's scratch folders (each session's $TMPDIR, listed below): a done session's; a stopped one's only once nothing has touched it for days, as it may be resumed; a running one's never. What's in rush's scratch folders but no session's once nothing has touched it for days and no running session uses it (none whose id starts its name). What's in them, never the folders that hold them: rush's scratch roots (rush in /tmp, and tmp in rush's folder, which sessions started before keep) and each project's folder in them.
 - Build caches that rebuild themselves (node_modules, .next, .turbo, target, dist) from worktrees nobody works in.
 - pnpm's node_modules are mostly hard links into its shared store, so removing them frees little until pnpm store prune runs: when the plan has any, it ends with pnpm store prune, once.
 - Never databases, ~/.claude, transcripts, anything in a project that isn't a cache or a worktree, or anything you're unsure of: those go in the list you leave, with why.
@@ -1172,7 +1198,7 @@ const CARE_PHASES: &str = "Phase 1, now, is read-only: survey (df -h, du, git st
 - every path you would delete, each with its size and why it's safe to go (a can-go worktree, a done session's scratch, a cache that rebuilds itself, …) and conservative: yes when it's only something made or fetched again that loses no work (a done session's scratch untouched for days, a build cache in a worktree nobody works in, pnpm store prune), else conservative: no;
 - each group's total, and a grand total of the space it frees;
 - what you'd leave, and why;
-- the same plan as $TMPDIR/cleanup-plan.tsv, one line per path: path, bytes, conservative (yes or no) and why, tab separated; it's the one file you write in phase 1. rush learns from it: a folder directly in ~/Library/Caches or ~/.cache marked yes becomes one of its rules, and its Clean up offers it from then on without an agent, so give each such line a why that says what makes it again;
+- the same plan as $TMPDIR/cleanup-plan.tsv, one line per path: path, bytes, conservative (yes or no) and why, tab separated; it's the one file you write in phase 1. rush learns from it: a folder directly in ~/Library/Caches or ~/.cache marked yes is proposed to the user as one of its rules (Settings › Disk), which runs only once they accept it, so give each such line a why that says what makes it again;
 - then, as the last lines, this block, which rush shows as a card: a line \"Decisions:\", a line \"1. **Clean up:** what deleting frees. (a) delete all of it; (b) only some, the user names which; (c) none.\" and a line \"My picks: 1a.\" (or the letter you'd pick).
 Phase 2 starts only once the user answers. Delete exactly what they approved, nothing new: write the removals as one script, $TMPDIR/cleanup.sh, one line per approved path (rm -rf for a folder or file, git -C <repo> worktree remove for a worktree), then pnpm store prune if the plan has it, and run it once, so the user sees and approves one command. Run df -h before and after. Look at each path again first: one that changed since the plan (touched since, or now in use) stays out of the script, and you say so. With (c), delete nothing and say what you'd have freed.
 ";
@@ -1183,7 +1209,7 @@ Look further, too: past what rush knows, find what takes the most space on this 
 - applications' caches in ~/Library/Caches and ~/.cache;
 - Xcode's DerivedData, device support for OS versions no device here runs, and unavailable simulators (xcrun simctl delete unavailable);
 - package managers' caches through their own commands (brew cleanup, npm cache clean --force, pnpm store prune, pip cache purge, cargo's registry cache), and build caches (target, node_modules, .next) in projects untouched for weeks;
-- Docker's dangling images and build cache (docker image prune, docker builder prune), never its volumes or containers;
+- Docker's dangling images, images no container uses made over a week ago, build cache and volumes with no name that no container uses (docker image prune, docker image prune -a --filter until=168h, docker builder prune, docker volume prune), then, under colima, colima ssh -- sudo fstrim -a so macOS gets the space back; never containers or named volumes;
 - the copies of Chrome each launch leaves in $(getconf DARWIN_USER_TEMP_DIR)/../X/com.google.Chrome.code_sign_clone, except those a running Chrome has open (lsof): they share most of their blocks with Chrome, so du overstates them; say what df shows they freed.
 Commands that free space (brew cleanup, docker image prune, …) go in the plan, and in phase 2's script once approved, as paths do.
 Never propose documents, Downloads, Desktop, photos, music, mail, messages, or anything in ~/Library/Containers, ~/Library/Application Support or ~/Library/Group Containers: list the biggest of these in your plan's leave list for the user to decide on.
