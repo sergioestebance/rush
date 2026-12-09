@@ -1,6 +1,6 @@
 {
- "commit": "0aa30a8051c80ce6b9b1b1e50aadfcfcaefba32c",
- "at": "2026-12-06T14:12:30Z",
+ "commit": "b7981191af5d9a9b14d087032533cd7e57f1d150",
+ "at": "2026-12-09T01:35:20Z",
  "metrics": {
   "binary: rush, release": {
    "kind": "binary",
@@ -389,8 +389,8 @@
   },
   "render 300 turns w120: warm frame at the end, allocations": {
    "kind": "allocs",
-   "value": 75,
-   "commit": "e9ffdc4fba6ecfe52f9a4625b731f23e2065e203"
+   "value": 71,
+   "commit": "b7981191af5d9a9b14d087032533cd7e57f1d150"
   },
   "render 300 turns w120: warm frame at the end, bytes": {
    "kind": "bytes",
@@ -399,8 +399,8 @@
   },
   "render 300 turns w120: warm frame mid-way (range), allocations": {
    "kind": "allocs",
-   "value": 73,
-   "commit": "e9ffdc4fba6ecfe52f9a4625b731f23e2065e203"
+   "value": 69,
+   "commit": "b7981191af5d9a9b14d087032533cd7e57f1d150"
   },
   "render 300 turns w120: warm frame mid-way (range), bytes": {
    "kind": "bytes",
@@ -449,8 +449,8 @@
   },
   "render 300 turns w250: warm frame at the end, allocations": {
    "kind": "allocs",
-   "value": 75,
-   "commit": "e9ffdc4fba6ecfe52f9a4625b731f23e2065e203"
+   "value": 71,
+   "commit": "b7981191af5d9a9b14d087032533cd7e57f1d150"
   },
   "render 300 turns w250: warm frame at the end, bytes": {
    "kind": "bytes",
@@ -459,42 +459,12 @@
   },
   "render 300 turns w250: warm frame mid-way (range), allocations": {
    "kind": "allocs",
-   "value": 73,
-   "commit": "e9ffdc4fba6ecfe52f9a4625b731f23e2065e203"
+   "value": 69,
+   "commit": "b7981191af5d9a9b14d087032533cd7e57f1d150"
   },
   "render 300 turns w250: warm frame mid-way (range), bytes": {
    "kind": "bytes",
    "value": 7906,
-   "commit": "e9ffdc4fba6ecfe52f9a4625b731f23e2065e203"
-  },
-  "render 3000 turns w120: catch-up: cold frame at the end, allocations": {
-   "kind": "allocs",
-   "value": 2194,
-   "commit": "e9ffdc4fba6ecfe52f9a4625b731f23e2065e203"
-  },
-  "render 3000 turns w120: catch-up: cold frame at the end, bytes": {
-   "kind": "bytes",
-   "value": 3054204,
-   "commit": "e9ffdc4fba6ecfe52f9a4625b731f23e2065e203"
-  },
-  "render 3000 turns w120: catch-up: warm frame at the end, allocations": {
-   "kind": "allocs",
-   "value": 329,
-   "commit": "e9ffdc4fba6ecfe52f9a4625b731f23e2065e203"
-  },
-  "render 3000 turns w120: catch-up: warm frame at the end, bytes": {
-   "kind": "bytes",
-   "value": 49143,
-   "commit": "e9ffdc4fba6ecfe52f9a4625b731f23e2065e203"
-  },
-  "render 3000 turns w120: catch-up: warm frame mid-way, allocations": {
-   "kind": "allocs",
-   "value": 327,
-   "commit": "e9ffdc4fba6ecfe52f9a4625b731f23e2065e203"
-  },
-  "render 3000 turns w120: catch-up: warm frame mid-way, bytes": {
-   "kind": "bytes",
-   "value": 47751,
    "commit": "e9ffdc4fba6ecfe52f9a4625b731f23e2065e203"
   },
   "render 3000 turns w120: chat: cold frame at the end, allocations": {
@@ -587,86 +557,6 @@
    "value": 285501075,
    "commit": "e9ffdc4fba6ecfe52f9a4625b731f23e2065e203"
   },
-  "render 3000 turns w120: live: answer applied (full story), allocations": {
-   "kind": "allocs",
-   "value": 1391,
-   "commit": "e9ffdc4fba6ecfe52f9a4625b731f23e2065e203"
-  },
-  "render 3000 turns w120: live: answer applied (full story), bytes": {
-   "kind": "bytes",
-   "value": 133566,
-   "commit": "e9ffdc4fba6ecfe52f9a4625b731f23e2065e203"
-  },
-  "render 3000 turns w120: live: cold frame at the end, allocations": {
-   "kind": "allocs",
-   "value": 955,
-   "commit": "e9ffdc4fba6ecfe52f9a4625b731f23e2065e203"
-  },
-  "render 3000 turns w120: live: cold frame at the end, bytes": {
-   "kind": "bytes",
-   "value": 3027776,
-   "commit": "e9ffdc4fba6ecfe52f9a4625b731f23e2065e203"
-  },
-  "render 3000 turns w120: live: delta, nothing new, allocations": {
-   "kind": "allocs",
-   "value": 2,
-   "commit": "e9ffdc4fba6ecfe52f9a4625b731f23e2065e203"
-  },
-  "render 3000 turns w120: live: delta, nothing new, bytes": {
-   "kind": "bytes",
-   "value": 116,
-   "commit": "e9ffdc4fba6ecfe52f9a4625b731f23e2065e203"
-  },
-  "render 3000 turns w120: live: first delta (3 turns), allocations": {
-   "kind": "allocs",
-   "value": 77,
-   "commit": "e9ffdc4fba6ecfe52f9a4625b731f23e2065e203"
-  },
-  "render 3000 turns w120: live: first delta (3 turns), bytes": {
-   "kind": "bytes",
-   "value": 18318,
-   "commit": "e9ffdc4fba6ecfe52f9a4625b731f23e2065e203"
-  },
-  "render 3000 turns w120: live: prompt (full story), allocations": {
-   "kind": "allocs",
-   "value": 681,
-   "commit": "e9ffdc4fba6ecfe52f9a4625b731f23e2065e203"
-  },
-  "render 3000 turns w120: live: prompt (full story), bytes": {
-   "kind": "bytes",
-   "value": 98264,
-   "commit": "e9ffdc4fba6ecfe52f9a4625b731f23e2065e203"
-  },
-  "render 3000 turns w120: live: story changed, then a frame, allocations": {
-   "kind": "allocs",
-   "value": 946,
-   "commit": "e9ffdc4fba6ecfe52f9a4625b731f23e2065e203"
-  },
-  "render 3000 turns w120: live: story changed, then a frame, bytes": {
-   "kind": "bytes",
-   "value": 210951,
-   "commit": "e9ffdc4fba6ecfe52f9a4625b731f23e2065e203"
-  },
-  "render 3000 turns w120: live: warm frame at the end, allocations": {
-   "kind": "allocs",
-   "value": 2,
-   "commit": "e9ffdc4fba6ecfe52f9a4625b731f23e2065e203"
-  },
-  "render 3000 turns w120: live: warm frame at the end, bytes": {
-   "kind": "bytes",
-   "value": 960,
-   "commit": "e9ffdc4fba6ecfe52f9a4625b731f23e2065e203"
-  },
-  "render 3000 turns w120: live: warm frame mid-way, allocations": {
-   "kind": "allocs",
-   "value": 0,
-   "commit": "e9ffdc4fba6ecfe52f9a4625b731f23e2065e203"
-  },
-  "render 3000 turns w120: live: warm frame mid-way, bytes": {
-   "kind": "bytes",
-   "value": 0,
-   "commit": "e9ffdc4fba6ecfe52f9a4625b731f23e2065e203"
-  },
   "render 3000 turns w120: normal: cold frame at the end, allocations": {
    "kind": "allocs",
    "value": 4085,
@@ -697,6 +587,36 @@
    "value": 7849,
    "commit": "e9ffdc4fba6ecfe52f9a4625b731f23e2065e203"
   },
+  "render 3000 turns w120: orchestrator: cold frame at the end, allocations": {
+   "kind": "allocs",
+   "value": 844,
+   "commit": "b7981191af5d9a9b14d087032533cd7e57f1d150"
+  },
+  "render 3000 turns w120: orchestrator: cold frame at the end, bytes": {
+   "kind": "bytes",
+   "value": 3347769,
+   "commit": "b7981191af5d9a9b14d087032533cd7e57f1d150"
+  },
+  "render 3000 turns w120: orchestrator: warm frame at the end, allocations": {
+   "kind": "allocs",
+   "value": 66,
+   "commit": "b7981191af5d9a9b14d087032533cd7e57f1d150"
+  },
+  "render 3000 turns w120: orchestrator: warm frame at the end, bytes": {
+   "kind": "bytes",
+   "value": 6614,
+   "commit": "b7981191af5d9a9b14d087032533cd7e57f1d150"
+  },
+  "render 3000 turns w120: orchestrator: warm frame mid-way, allocations": {
+   "kind": "allocs",
+   "value": 64,
+   "commit": "b7981191af5d9a9b14d087032533cd7e57f1d150"
+  },
+  "render 3000 turns w120: orchestrator: warm frame mid-way, bytes": {
+   "kind": "bytes",
+   "value": 4726,
+   "commit": "b7981191af5d9a9b14d087032533cd7e57f1d150"
+  },
   "render 3000 turns w120: stream: delta, then a frame, allocations": {
    "kind": "allocs",
    "value": 90,
@@ -705,36 +625,6 @@
   "render 3000 turns w120: stream: delta, then a frame, bytes": {
    "kind": "bytes",
    "value": 15902,
-   "commit": "e9ffdc4fba6ecfe52f9a4625b731f23e2065e203"
-  },
-  "render 3000 turns w120: trail: cold frame at the end, allocations": {
-   "kind": "allocs",
-   "value": 1244,
-   "commit": "e9ffdc4fba6ecfe52f9a4625b731f23e2065e203"
-  },
-  "render 3000 turns w120: trail: cold frame at the end, bytes": {
-   "kind": "bytes",
-   "value": 2973036,
-   "commit": "e9ffdc4fba6ecfe52f9a4625b731f23e2065e203"
-  },
-  "render 3000 turns w120: trail: warm frame at the end, allocations": {
-   "kind": "allocs",
-   "value": 81,
-   "commit": "e9ffdc4fba6ecfe52f9a4625b731f23e2065e203"
-  },
-  "render 3000 turns w120: trail: warm frame at the end, bytes": {
-   "kind": "bytes",
-   "value": 8682,
-   "commit": "e9ffdc4fba6ecfe52f9a4625b731f23e2065e203"
-  },
-  "render 3000 turns w120: trail: warm frame mid-way, allocations": {
-   "kind": "allocs",
-   "value": 79,
-   "commit": "e9ffdc4fba6ecfe52f9a4625b731f23e2065e203"
-  },
-  "render 3000 turns w120: trail: warm frame mid-way, bytes": {
-   "kind": "bytes",
-   "value": 7202,
    "commit": "e9ffdc4fba6ecfe52f9a4625b731f23e2065e203"
   },
   "render 3000 turns w120: warm frame at the end, allocations": {
