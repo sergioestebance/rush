@@ -1,6 +1,6 @@
 {
  "commit": "b7981191af5d9a9b14d087032533cd7e57f1d150",
- "at": "2026-12-12T20:22:55Z",
+ "at": "2026-12-13T19:37:31Z",
  "metrics": {
   "binary: rush, release": {
    "kind": "binary",
@@ -703,5 +703,7 @@
    "commit": "e9ffdc4fba6ecfe52f9a4625b731f23e2065e203"
   }
  },
- "flagged": []
+ "flagged": [
+  "ui: footprint"
+ ]
 }
