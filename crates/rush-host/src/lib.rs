@@ -115,6 +115,46 @@ pub fn alive(pid: i64) -> bool {
     ok && !rush_sys::proc::zombie(pid as i32)
 }
 
+/// Whether the host info names still runs: its pid answers, and the
+/// process holding that pid started before the host last published
+/// (rush_sys::proc::started_after). Only a running host writes
+/// `updated_at`, so a process that started later holds a pid handed out
+/// again and is not the host: a stop has nothing to wait for, a delete
+/// nothing to spare.
+pub fn host_alive(info: &Info) -> bool {
+    alive(info.host_pid)
+        && !rush_sys::proc::started_after(info.host_pid as rush_sys::proc::Pid, info.updated_at.to_ms())
+}
+
 // Every test runs in a throwaway home (rush-testenv).
 #[cfg(test)]
 rush_testenv::sandboxed!();
+
+#[cfg(test)]
+mod host_alive_tests {
+    use super::*;
+    use rush_state::Time;
+
+    fn info(pid: u32, updated_ms: i64) -> Info {
+        Info {
+            host_pid: pid as i64,
+            updated_at: Time::from_ms(updated_ms),
+            ..Info::default()
+        }
+    }
+
+    /// A pid another program took after the host last published is not
+    /// the host; the host itself, publishing after it started, is.
+    #[test]
+    fn a_pid_taken_by_a_later_program_is_not_the_host() {
+        let mut other = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let now = Time::now().to_ms();
+        let pid = other.id();
+        let (later, own) = (host_alive(&info(pid, now - 3_600_000)), host_alive(&info(pid, now)));
+        let _ = other.kill();
+        let _ = other.wait();
+        assert!(!later, "a process started an hour after the host's last word");
+        assert!(own, "the host, which published after it started");
+        assert!(host_alive(&info(std::process::id(), 0)), "no word yet: a doubt leaves it running");
+    }
+}

@@ -147,10 +147,17 @@ impl Info {
     /// (ReadInfo's rule).
     fn settle(&mut self) {
         self.kind = rush_core::adapter::migrated(&self.kind).0;
-        if !alive(self.host_pid) && !self.sleeping {
+        if !host_alive(&self) && !self.sleeping {
             self.state = "stopped".into();
         }
     }
+}
+
+/// Whether the host a session's info names still runs: its pid is there
+/// and was not handed out again since the host last published
+/// (rush_sys::proc::started_after).
+pub fn host_alive(i: &Info) -> bool {
+    alive(i.host_pid) && !rush_sys::proc::started_after(i.host_pid as i32, i.updated_at.to_ms())
 }
 
 /// Whether process pid is there (signal 0), even if it isn't ours.

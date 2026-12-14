@@ -307,6 +307,27 @@ pub fn started(pid: Pid) -> Option<SystemTime> {
     os::started(pid)
 }
 
+/// How much later than `after_ms` a process may have started and still be
+/// taken for the one that was there then: room for a clock set back, far
+/// short of the time a pid takes to be handed out again.
+const REUSED_PID_SLACK_MS: i64 = 60_000;
+
+/// Whether pid now holds a process that started after `after_ms` (Unix
+/// milliseconds), past a minute's slack: the pid was handed out again since
+/// then, as after a reboot, so it is another program. A session's host,
+/// which publishes its info while it runs, started before its last
+/// `updatedAt`; a process that started later never is that host. False when
+/// either time is unknown, so a doubt leaves the process taken for it.
+pub fn started_after(pid: Pid, after_ms: i64) -> bool {
+    if after_ms <= 0 {
+        return false;
+    }
+    let Some(since) = started(pid).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()) else {
+        return false;
+    };
+    i64::try_from(since.as_millis()).is_ok_and(|ms| ms > after_ms + REUSED_PID_SLACK_MS)
+}
+
 /// Why [`kill`] failed.
 #[derive(Debug, PartialEq, Eq)]
 pub enum KillError {
