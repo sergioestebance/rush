@@ -100,7 +100,8 @@ pub fn last_turn_from_info(id: &str) -> Time {
         return Time::default();
     };
     // A host that's gone isn't working, whatever it last wrote.
-    if !host_alive(info.host_pid) && !info.sleeping {
+    let updated = info.updated_at.as_deref().and_then(Time::parse).unwrap_or_default();
+    if !host_alive(info.host_pid, updated.to_ms()) && !info.sleeping {
         info.state = "stopped".into();
     }
     if info.state == "working" {
@@ -114,9 +115,11 @@ pub fn last_turn_from_info(id: &str) -> Time {
     read(&info.updated_at)
 }
 
-/// Whether the host process pid runs: Go's host.alive.
-fn host_alive(pid: i64) -> bool {
-    if pid <= 0 {
+/// Whether the host process pid runs (Go's host.alive) and was not handed
+/// out again since the host last published at `updated_ms`
+/// (rush_sys::proc::started_after).
+fn host_alive(pid: i64, updated_ms: i64) -> bool {
+    if pid <= 0 || pid > i32::MAX as i64 || rush_sys::proc::started_after(pid as i32, updated_ms) {
         return false;
     }
     // SAFETY: signal 0 only asks whether the process is there.
@@ -424,16 +427,18 @@ mod tests {
         assert!(!session_config_readable("s1"));
         std::fs::write(dir.join("config.json"), "{}").unwrap();
         assert!(session_config_readable("s1"));
+        // This process stands in for the host, so it last published now: a
+        // host always publishes after it starts (rush_sys::proc::started_after).
         let me = std::process::id();
+        let now = Time::now().to_ms();
+        let (updated, idle) = (Time::from_ms(now).format(), Time::from_ms(now - 3_600_000).format());
         let info = |state: &str| {
-            format!(
-                r#"{{"hostPid":{me},"state":"{state}","updatedAt":"2026-10-21T12:00:00Z","idleSince":"2026-10-21T11:00:00Z"}}"#
-            )
+            format!(r#"{{"hostPid":{me},"state":"{state}","updatedAt":"{updated}","idleSince":"{idle}"}}"#)
         };
         std::fs::write(dir.join("info.json"), info("working")).unwrap();
         assert!(last_turn_from_info("s1").is_zero(), "working");
         std::fs::write(dir.join("info.json"), info("idle")).unwrap();
-        assert_eq!(last_turn_from_info("s1").format(), "2026-10-21T11:00:00Z");
+        assert_eq!(last_turn_from_info("s1").format(), idle);
         // A host that's gone isn't working, whatever it last wrote.
         std::fs::write(
             dir.join("info.json"),

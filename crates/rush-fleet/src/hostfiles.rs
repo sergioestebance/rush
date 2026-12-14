@@ -97,7 +97,7 @@ impl Hosts for InfoFiles {
                 continue;
             };
             let Some(info) = &c.info else { continue };
-            let dead = info.state != "stopped" && !alive(info.host_pid);
+            let dead = info.state != "stopped" && !host_alive(&info);
             same = same && dead == c.dead;
             c.dead = dead;
             if info.is_remote() {
@@ -169,6 +169,13 @@ fn parse_config(b: &[u8]) -> Option<HostConfig> {
 /// A turn under way: a host gone then has gone mid-turn.
 fn mid_turn(i: &HostInfo) -> bool {
     !i.sleeping && (i.state == "working" || i.state == "blocked")
+}
+
+/// Whether the host a session's info names still runs: its pid lives and
+/// was not handed out again since the host last published
+/// (rush_sys::proc::started_after).
+fn host_alive(i: &HostInfo) -> bool {
+    alive(i.host_pid) && !rush_sys::proc::started_after(i.host_pid, i.updated_at)
 }
 
 /// Whether a host's process lives: one rush started before a #reload

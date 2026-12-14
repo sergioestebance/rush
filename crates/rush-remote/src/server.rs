@@ -572,7 +572,7 @@ impl Server {
         rush_host::list()
             .into_iter()
             .map(|info| {
-                let alive = rush_host::alive(info.host_pid);
+                let alive = rush_host::host_alive(&info);
                 Session { info, alive }
             })
             .collect()
@@ -647,7 +647,7 @@ impl Server {
             // It's rush's now.
             crate::others::forget();
         }
-        let alive = rush_host::alive(info.host_pid);
+        let alive = rush_host::host_alive(&info);
         write_json(&Session { info, alive })
     }
 
@@ -745,13 +745,13 @@ impl Server {
             return fail(404, "no such session");
         }
         if let Ok(info) = rush_host::read_info(id)
-            && rush_host::alive(info.host_pid)
+            && rush_host::host_alive(&info)
         {
             if let Ok(c) = rush_host::Client::dial(id) {
                 let _ = c.stop();
             }
             let until = std::time::Instant::now() + self.delete_wait;
-            while rush_host::alive(info.host_pid) {
+            while rush_host::host_alive(&info) {
                 if std::time::Instant::now() >= until || !r.ctx.sleep(Duration::from_millis(20)) {
                     return fail(409, "the session didn't stop");
                 }
@@ -796,7 +796,7 @@ impl Server {
         let info = rush_host::read_info(id);
         let mut woke = false;
         let mut err: Option<String> = None;
-        let running = info.as_ref().is_ok_and(|i| rush_host::alive(i.host_pid));
+        let running = info.as_ref().is_ok_and(|i| rush_host::host_alive(&i));
         // A send wakes a stopped session, and so does an mcp op: the
         // servers are kept with it, for its agent's next start.
         if (o.op == "send" || mcp) && !running {
@@ -917,7 +917,7 @@ impl Server {
                 let Ok(info) = rush_host::read_info(&id) else {
                     break;
                 };
-                if !rush_host::alive(info.host_pid) || info.takes_mcp() {
+                if !rush_host::host_alive(&info) || info.takes_mcp() {
                     break;
                 }
                 if info.quiet() {
@@ -1138,7 +1138,7 @@ impl Server {
                             return;
                         }
                     };
-                    if rush_host::alive(info.host_pid) {
+                    if rush_host::host_alive(&info) {
                         if let Ok(c) = rush_host::Client::dial(&id) {
                             send(w, "reset", &Value::Null);
                             let mut emit = |b: Vec<u8>| {

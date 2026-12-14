@@ -521,6 +521,47 @@ fn delete_takes_a_session_for_good() {
     assert_eq!(r.status, 405);
 }
 
+// A session whose host ended long ago while another program took its pid,
+// as a reboot hands pids out again: the delete has no host to wait for, so
+// it takes the session instead of answering 409 for good.
+#[test]
+fn delete_takes_a_session_whose_pid_another_program_took() {
+    let _h = home();
+    let f = fake_host("cafebabe", "job", "/work");
+    let mut s = Server::new(
+        Config {
+            name: "box".into(),
+            ..Config::default()
+        },
+        TOKEN.into(),
+        rush_core::adapter::Registry::new(),
+    );
+    s.delete_wait = Duration::from_millis(50);
+    let s = Arc::new(s);
+    let b = bearer(TOKEN);
+    let hdr = [("Authorization", b.as_str())];
+    let mut other = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+    let mut info = f.info.clone();
+    info.host_pid = other.id() as i64;
+    let an_hour_ago = Time::now().to_ms() - 3_600_000;
+    info.updated_at = Time::from_ms(an_hour_ago);
+    std::fs::write(
+        rush_host::dir("cafebabe").join("info.json"),
+        serde_json::to_vec(&info).unwrap(),
+    )
+    .unwrap();
+    let r = call(&s, "DELETE", "/api/sessions/cafebabe", "", &hdr);
+    let _ = other.kill();
+    let _ = other.wait();
+    assert_eq!(
+        r.status,
+        204,
+        "a pid another program took: {}",
+        String::from_utf8_lossy(r.bytes())
+    );
+    assert!(!rush_host::dir("cafebabe").exists(), "the folder outlived the delete");
+}
+
 /// Every control the web app has, sent as the browser would: what reaches
 /// the host is what the app asked for, and nothing carries a path.
 #[test]

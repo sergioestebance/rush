@@ -130,6 +130,15 @@ struct Info {
     #[serde(rename = "hostPid")]
     host_pid: i32,
     inbox: bool,
+    #[serde(rename = "updatedAt")]
+    updated_at: rush_state::Time,
+}
+
+/// Whether the host a session's info names still runs: its pid is there
+/// and was not handed out again since the host last published
+/// (rush_sys::proc::started_after).
+fn host_alive(i: &Info) -> bool {
+    alive(i.host_pid) && !rush_sys::proc::started_after(i.host_pid, i.updated_at.to_ms())
 }
 
 /// What a main session's inbox file is called (host.MainNotice).
@@ -174,7 +183,7 @@ impl Host for FileHost {
         let Some(info) = self.info(id) else {
             return Err(format!("no session {id}"));
         };
-        if !info.inbox || !alive(info.host_pid) {
+        if !info.inbox || !host_alive(&info) {
             return Ok(());
         }
         let dir = self.dir(id).join("inbox");
@@ -192,7 +201,7 @@ impl Host for FileHost {
     }
 
     fn session_alive(&self, id: &str) -> bool {
-        self.info(id).is_some_and(|i| alive(i.host_pid))
+        self.info(id).is_some_and(|i| host_alive(&i))
     }
 
     fn session_name(&self, id: &str) -> Option<String> {
