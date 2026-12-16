@@ -268,7 +268,8 @@ impl Driver for Claude {
         ho.env.push(headless::CHECKPOINT_ENV.into());
         ho.env.extend(o.env.iter().cloned());
         let names: Vec<String> = tools.iter().map(|t| t.name.clone()).collect();
-        let taps = set_tap(&o, &tools, &mcp, &mut ho);
+        let bypass = Arc::new(AtomicBool::new(o.mode == BYPASS));
+        let taps = set_tap(&o, &tools, &mcp, &bypass, &mut ho);
         let login = crate::login::signed_in_as(&acct);
         let (s, reader) = headless::start(&ho).inspect_err(|_| {
             if !mcp_file.is_empty() {
@@ -316,6 +317,8 @@ impl Driver for Claude {
             taps,
             dir: o.dir.clone(),
             sid: Mutex::new(o.session_id.clone()),
+            launched_bypass: o.mode == BYPASS,
+            bypass: bypass.clone(),
             asks: Mutex::new(HashMap::new()),
             waits: Mutex::new(HashMap::new()),
             live: Mutex::new(crate::usage::Usage::default()),
@@ -326,21 +329,24 @@ impl Driver for Claude {
     }
 }
 
-/// Points o's tap at ho's, but for rush's own tools' traffic and the
-/// caller's servers' trusted calls, and has ho skip what's only relayed:
-/// whether it taps.
+/// Points o's tap at ho's, but for rush's own tools' traffic, the
+/// caller's servers' trusted calls and what bypass mode answers, and has
+/// ho skip what's only relayed: whether it taps.
 fn set_tap(
     o: &StartOptions,
     tools: &[ToolServer],
     mcp: &Arc<Mutex<Vec<McpServer>>>,
+    bypass: &Arc<AtomicBool>,
     ho: &mut headless::Options,
 ) -> bool {
     let taps = o.tap.is_some();
     if let Some(tap) = o.tap.clone() {
         let tools = tools.to_vec();
         let mcp = mcp.clone();
+        let bypass = bypass.clone();
         ho.tap = Some(Arc::new(move |line: &[u8]| {
-            if !own_traffic(&tools, &lock(&mcp), line) {
+            let bypass = bypass.load(Ordering::SeqCst);
+            if !own_traffic(&tools, &lock(&mcp), bypass, line) {
                 tap(line);
             }
         }));
@@ -389,6 +395,11 @@ struct Passed {
     guard_pid: i32,
     /// The caller's servers' config file, gone when Claude Code is.
     mcp_file: String,
+    /// Whether Claude Code was started in bypass, and runs in it now: the
+    /// host's mode may name a switch Claude Code refused. None from an
+    /// older build, which passed neither: the host's mode then.
+    launched_bypass: Option<bool>,
+    bypass: Option<bool>,
 }
 
 impl Adopter for Claude {
@@ -428,7 +439,9 @@ impl Adopter for Claude {
             dir: o.dir.clone(),
             ..headless::Options::default()
         };
-        let taps = set_tap(&o, &tools, &mcp, &mut ho);
+        let launched_bypass = p.launched_bypass.unwrap_or(o.mode == BYPASS);
+        let bypass = Arc::new(AtomicBool::new(p.bypass.unwrap_or(o.mode == BYPASS)));
+        let taps = set_tap(&o, &tools, &mcp, &bypass, &mut ho);
         let (s, reader) = headless::adopt(&ho, k)?;
         let inner = Arc::new(Inner {
             s: s.clone(),
@@ -450,6 +463,8 @@ impl Adopter for Claude {
             } else {
                 p.sid
             }),
+            launched_bypass,
+            bypass: bypass.clone(),
             asks: Mutex::new(HashMap::new()),
             waits: Mutex::new(HashMap::new()),
             live: Mutex::new(crate::usage::Usage::default()),
@@ -505,6 +520,8 @@ impl adapter::Upgrader for ClaudeConn {
             seq: k.seq,
             guard_pid,
             mcp_file: c.mcp_file.clone(),
+            launched_bypass: Some(c.launched_bypass),
+            bypass: Some(c.bypass.load(Ordering::SeqCst)),
         };
         Ok(adapter::Upgrade {
             pid: k.pid,
@@ -647,7 +664,7 @@ fn mcp_flags(servers: &[McpServer], dir: &str) -> adapter::Result<Vec<String>> {
 /// A control request for rush's own tools: an MCP message, or a
 /// permission check for one that never asks (the caller's servers' among
 /// them). It stays between Claude Code and rush.
-fn own_traffic(tools: &[ToolServer], mcp: &[McpServer], l: &[u8]) -> bool {
+fn own_traffic(tools: &[ToolServer], mcp: &[McpServer], bypass: bool, l: &[u8]) -> bool {
     if !l.starts_with(br#"{"type":"control_request""#) {
         return false;
     }
@@ -671,8 +688,30 @@ fn own_traffic(tools: &[ToolServer], mcp: &[McpServer], l: &[u8]) -> bool {
     (sub == "mcp_message"
         && r.server_name
             .is_some_and(|s| tools.iter().any(|t| t.name == s)))
-        || (sub == "can_use_tool" && r.tool_name.is_some_and(|n| is_trusted(tools, mcp, &n)))
+        || (sub == "can_use_tool"
+            && r.tool_name.is_some_and(|n| {
+                is_trusted(tools, mcp, &n) || bypass && bypass_answer(&n).is_some()
+            }))
 }
+
+/// Claude Code's mode that asks nobody (Baker starts every chat in it).
+const BYPASS: &str = "bypassPermissions";
+
+/// How bypass mode answers what Claude Code still asks about there, with
+/// nobody to ask: a plan goes ahead, back to bypass; a question stays the
+/// person's (None); anything else (a command it can't be sure it read as
+/// the shell will, a protected path) is refused, with what to do instead.
+fn bypass_answer(tool: &str) -> Option<bool> {
+    match crate::tools::kind_of(tool) {
+        rush_core::tool::Kind::Question => None,
+        rush_core::tool::Kind::PlanMode => Some(true),
+        _ => Some(false),
+    }
+}
+
+/// What the agent is told when bypass mode refuses a call Claude Code
+/// still asks about: nobody is asked in this mode, so it tries another way.
+pub(crate) const BYPASS_REFUSAL: &str = "Blocked: Claude Code wants a person to approve this call, and nobody is asked in this session. Do it another way: write any script or file with the file tool (Write), then run it with one plain Bash command. Never put a heredoc together with $(...) in one command, and never chain it after cd ... &&.";
 
 /// The reading in raw as the login's, when it is one and not the last one
 /// again inside half a minute; it is kept as the last then (conn.go:308-330).
@@ -729,6 +768,13 @@ struct Inner {
     dir: String,
     /// Its session id, as it last said: see heard.
     sid: Mutex<String>,
+    /// Whether it was started in bypass mode: Claude Code takes a switch
+    /// to bypass only then (bypass_not_launched).
+    launched_bypass: bool,
+    /// Whether it runs in bypass mode, so answers new asks there itself
+    /// (bypass_answer): as started, then as set_mode last set it. An ask
+    /// already waiting when it switches into bypass stays the person's.
+    bypass: Arc<AtomicBool>,
     /// Approvals and questions not yet answered.
     asks: Mutex<HashMap<String, PermissionRequest>>,
     /// Control requests out, by id.
@@ -766,6 +812,16 @@ impl Inner {
                     // everything, or a caller's tool): they only draw, or
                     // the caller chose them, so yes.
                     let _ = self.s.allow(e, None, false);
+                    return true;
+                }
+                if self.bypass.load(Ordering::SeqCst)
+                    && let Some(yes) = bypass_answer(&e.tool)
+                {
+                    let _ = if yes {
+                        self.s.allow(e, None, false)
+                    } else {
+                        self.s.deny(e, BYPASS_REFUSAL, false)
+                    };
                     return true;
                 }
                 lock(&self.asks).insert(e.id.clone(), e.clone());
@@ -953,8 +1009,20 @@ impl Conn for ClaudeConn {
     fn set_model(&self, model: &str) -> adapter::Result<()> {
         self.0.s.set_model(model)
     }
+    /// Leaving bypass, the person is asked again before Claude Code is
+    /// told, so no ask in between is refused for them; going into it,
+    /// asks are answered only once it is told, and only when it started in
+    /// bypass, as Claude Code refuses the switch otherwise.
     fn set_mode(&self, mode: &str) -> adapter::Result<()> {
-        self.0.s.set_permission_mode(mode)
+        let bypass = mode == BYPASS;
+        if !bypass {
+            self.0.bypass.store(false, Ordering::SeqCst);
+        }
+        self.0.s.set_permission_mode(mode)?;
+        if bypass && self.0.launched_bypass {
+            self.0.bypass.store(true, Ordering::SeqCst);
+        }
+        Ok(())
     }
     fn close(&self) -> adapter::Result<()> {
         self.0.s.stop(Duration::from_secs(3))

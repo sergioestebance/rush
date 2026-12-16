@@ -287,7 +287,11 @@ fn own_traffic_stays_off_the_tap() {
         (r#"{"type":"user"}"#, false),
     ] {
         let mcp = [server("threads", "/run/threads")];
-        assert_eq!(own_traffic(&tools, &mcp, line.as_bytes()), want, "{line}");
+        assert_eq!(
+            own_traffic(&tools, &mcp, false, line.as_bytes()),
+            want,
+            "{line}"
+        );
     }
     assert!(relay_only(br#"{"type":"stream_event","event":{}}"#));
     assert!(!relay_only(br#"{"type":"assistant"}"#));
@@ -772,4 +776,230 @@ while read -r more; do printf '%s\n' "$more" >> "$LOG"; done
     );
     assert!(args.contains(r#""model":"haiku""#), "{args}");
     let _ = conn.close();
+}
+
+/// The shape of the Bash command that stopped a bypass chat on Claude
+/// Code's "can't be sure it read this command the way the shell will"
+/// check (a heredoc, then $(...) after cd ... &&), its names made up.
+/// Claude Code 2.1.348 asks about this one in bypass mode too.
+const MISREAD: &str = r##"cat > $TMPDIR/scripts/check-board.js <<'EOF'
+const { chromium } = require(process.env.TMPDIR + '/pw/node_modules/playwright-core');
+(async () => {
+  const b = await chromium.connectOverCDP(process.argv[2]);
+  const ctx = b.contexts()[0]; const p = ctx.pages().find(x => x.url().includes('board')) || ctx.pages()[0];
+  await p.goto('https://board.example.com/?v=' + Date.now()); await p.waitForTimeout(3500);
+  const f = p.frames().find(f => f.url().includes('board')) || p.mainFrame();
+  const cards = await f.$$('.card'); console.log('cards', cards.length);
+  await cards[0].click(); await p.waitForTimeout(800);
+  const open = await f.$eval('#view', d => d.open);
+  const txt = await f.$eval('#view', d => d.innerText);
+  const link = await f.$eval('#v-link', a => a.hidden ? null : a.href);
+  console.log('dialog open:', open); console.log('TEXT:', JSON.stringify(txt)); console.log('LINK:', link);
+  await p.screenshot({ path: process.env.TMPDIR + '/shots/board-shot.png' });
+  await b.close();
+})().catch(e => { console.error(e.message); process.exit(1); });
+EOF
+cd $TMPDIR && URL=$(browser-tool cdp tab_1 2>/dev/null | grep wss) && node $TMPDIR/scripts/check-board.js "$URL""##;
+
+/// Bypass mode asks nobody: Claude Code still asks about some calls there
+/// (a command it can't be sure it read as the shell will), and the conn
+/// refuses each itself, with what to do instead, so no approval and no
+/// line of it reaches the host. A plan it leaves plan mode with goes ahead,
+/// back to bypass. A question is still the person's, and once the session
+/// is set to another mode, its asks are the person's again.
+#[test]
+fn bypass_asks_nobody() {
+    let dir = tempfile::tempdir().unwrap();
+    let ask = |id: &str, tool: &str, input: Value| {
+        // In Claude Code's own order: its type first.
+        let request = json!({
+            "subtype": "can_use_tool", "tool_name": tool, "input": input,
+            "tool_use_id": format!("tu-{id}"),
+            "decision_reason": "Claude Code can't be sure it read this command the way the shell will, so it can't rule out a dangerous removal.",
+        });
+        format!(r#"{{"type":"control_request","request_id":"{id}","request":{request}}}"#)
+    };
+    let first = [
+        ask("b-1", "Bash", json!({"command": MISREAD})),
+        ask(
+            "b-2",
+            "Write",
+            json!({"file_path": "/x/.git/config", "content": ""}),
+        ),
+        ask("p-1", "ExitPlanMode", json!({"plan": "Do it."})),
+        ask(
+            "q-1",
+            "AskUserQuestion",
+            json!({"questions": [{"question": "Go?", "options": [{"label": "yes"}]}]}),
+        ),
+    ];
+    let then = [ask("d-1", "Bash", json!({"command": MISREAD}))];
+    let a = dir.path().join("first.jsonl");
+    let b = dir.path().join("then.jsonl");
+    std::fs::write(&a, first.join("\n") + "\n").unwrap();
+    std::fs::write(&b, then.join("\n") + "\n").unwrap();
+    let (bin, log) = fake_claude(
+        dir.path(),
+        &format!(
+            r#"read -r init
+cat '{}'
+for n in 1 2 3 4; do read -r l; printf '%s\n' "$l" >> "$LOG"; done
+read -r l; id=$(printf '%s' "$l" | sed -n 's/.*"request_id":"\(rush-[0-9]*\)".*/\1/p')
+echo '{{"type":"control_response","response":{{"subtype":"success","request_id":"'$id'","response":{{}}}}}}'
+cat '{}'
+read -r l; printf '%s\n' "$l" >> "$LOG"
+"#,
+            a.display(),
+            b.display()
+        ),
+    );
+    let tapped = Arc::new(Mutex::new(Vec::<String>::new()));
+    let t = tapped.clone();
+    let (tx, rx) = channel();
+    let conn = Claude::new()
+        .start(
+            StartOptions {
+                profile: crate::adapter::profile(&Account::at("x", dir.path().join("cfg"))),
+                binary: bin.display().to_string(),
+                mode: "bypassPermissions".into(),
+                tap: Some(Arc::new(move |l: &[u8]| {
+                    lock(&t).push(String::from_utf8_lossy(l).into_owned())
+                })),
+                ..StartOptions::default()
+            },
+            Arc::new(Tagged { key: 3u8, tx }),
+        )
+        .unwrap();
+    let q = loop {
+        match next(&rx) {
+            Event::Question(q) => break q,
+            Event::Approval(a) => panic!("bypass mode asked the person: {}", a.id),
+            _ => {}
+        }
+    };
+    assert_eq!(q.id, "q-1", "the question is still the person's");
+    let answers = [("Go?".to_string(), vec!["yes".to_string()])].into();
+    conn.answerer()
+        .unwrap()
+        .answer_question("q-1", &answers)
+        .unwrap();
+    conn.set_mode("default").unwrap();
+    let d = loop {
+        match next(&rx) {
+            Event::Approval(a) => break a,
+            Event::Question(q) => panic!("another question: {}", q.id),
+            _ => {}
+        }
+    };
+    assert_eq!(d.id, "d-1", "set out of bypass, the person is asked again");
+    conn.responder().unwrap().deny("d-1", "no", false).unwrap();
+    assert!(matches!(rx.recv_timeout(WAIT), Ok(Said::Ended(3, _))));
+    let said: Vec<Value> = std::fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let to = |id: &str| -> &Value {
+        let r = said
+            .iter()
+            .find(|v| v["response"]["request_id"] == id)
+            .unwrap_or_else(|| panic!("nothing answered {id}: {said:?}"));
+        &r["response"]["response"]
+    };
+    for id in ["b-1", "b-2"] {
+        let r = to(id);
+        assert_eq!(r["behavior"], "deny", "{id}: {r}");
+        assert_eq!(r["interrupt"], false, "{id} lets the agent try again: {r}");
+        assert_eq!(r["message"], BYPASS_REFUSAL, "{id}: {r}");
+    }
+    assert_eq!(to("p-1")["behavior"], "allow", "the plan goes ahead");
+    assert_eq!(to("q-1")["behavior"], "allow");
+    assert_eq!(to("d-1")["message"], "no");
+    let tapped = lock(&tapped);
+    for id in ["b-1", "b-2", "p-1"] {
+        let id = format!(r#""request_id":"{id}""#);
+        assert!(
+            !tapped
+                .iter()
+                .any(|l| l.contains(&id) && l.contains("control_request")),
+            "bypass's ask reached the tap: {id}"
+        );
+    }
+    for id in ["q-1", "d-1"] {
+        let id = format!(r#""request_id":"{id}""#);
+        assert!(
+            tapped.iter().any(|l| l.contains(&id)),
+            "{id} must reach the tap"
+        );
+    }
+}
+
+/// Claude Code takes a switch to bypass only in a session it started in
+/// bypass (bypass_not_launched): elsewhere, the switch leaves the person
+/// asked, so no ask is refused for them.
+#[test]
+fn bypass_set_later_asks_the_person_unless_started_in_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let ask = dir.path().join("ask.jsonl");
+    std::fs::write(
+        &ask,
+        r#"{"type":"control_request","request_id":"w-1","request":{"subtype":"can_use_tool","tool_name":"Write","input":{"file_path":"/x/a","content":""},"tool_use_id":"tu-w"}}
+"#,
+    )
+    .unwrap();
+    let (bin, log) = fake_claude(
+        dir.path(),
+        &format!(
+            r#"read -r init
+read -r mode; printf '%s\n' "$mode" >> "$LOG"
+cat '{}'
+read -r l; printf '%s\n' "$l" >> "$LOG"
+"#,
+            ask.display()
+        ),
+    );
+    let (tx, rx) = channel();
+    let conn = Claude::new()
+        .start(
+            StartOptions {
+                profile: crate::adapter::profile(&Account::at("x", dir.path().join("cfg"))),
+                binary: bin.display().to_string(),
+                mode: "default".into(),
+                ..StartOptions::default()
+            },
+            Arc::new(Tagged { key: 5u8, tx }),
+        )
+        .unwrap();
+    conn.set_mode("bypassPermissions").unwrap();
+    let a = loop {
+        if let Event::Approval(a) = next(&rx) {
+            break a;
+        }
+    };
+    assert_eq!(a.id, "w-1", "the person is still asked");
+    conn.responder().unwrap().deny("w-1", "no", false).unwrap();
+    assert!(matches!(rx.recv_timeout(WAIT), Ok(Said::Ended(5, _))));
+    want_in(
+        &log.display().to_string(),
+        &[r#""mode":"bypassPermissions""#, r#""message":"no""#],
+    );
+}
+
+/// An upgrade carries whether Claude Code started in bypass and runs in it,
+/// not the host's mode, which may name a switch it refused; what an older
+/// build passed says neither, so the host's mode stands in.
+#[test]
+fn upgrade_carries_bypass() {
+    let old: Passed = serde_json::from_str(r#"{"sid":"s"}"#).unwrap();
+    assert_eq!((old.launched_bypass, old.bypass), (None, None));
+    let p = Passed {
+        launched_bypass: Some(false),
+        bypass: Some(false),
+        ..Passed::default()
+    };
+    let back: Passed = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
+    assert_eq!(
+        (back.launched_bypass, back.bypass),
+        (Some(false), Some(false))
+    );
 }
