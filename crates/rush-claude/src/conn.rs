@@ -711,7 +711,7 @@ fn bypass_answer(tool: &str) -> Option<bool> {
 
 /// What the agent is told when bypass mode refuses a call Claude Code
 /// still asks about: nobody is asked in this mode, so it tries another way.
-pub(crate) const BYPASS_REFUSAL: &str = "Blocked: Claude Code wants a person to approve this call, and nobody is asked in this session. Do it another way: write any script or file with the file tool (Write), then run it with one plain Bash command. Never put a heredoc together with $(...) in one command, and never chain it after cd ... &&.";
+pub(crate) const BYPASS_REFUSAL: &str = "Blocked: Claude Code wants a person to approve this call, and nobody is asked in this session. Do it another way. For a command: write any script or file with the file tool (Write), then run it with one plain Bash command, never a heredoc together with $(...), and never chained after cd ... &&. For a file in a protected place (.git, .claude, settings): leave it, or say what change it needs.";
 
 /// The reading in raw as the login's, when it is one and not the last one
 /// again inside half a minute; it is kept as the last then (conn.go:308-330).
