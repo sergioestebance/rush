@@ -173,6 +173,7 @@ fn entry_at(f: &File, p: &Place) -> Option<Entry> {
 /// the model's last word.
 #[derive(Default)]
 struct Run {
+    trace: crate::messages::CompactionTrace,
     open: bool,
     start: Ms,
     tokens: TokenUsage,
@@ -185,10 +186,15 @@ impl Run {
     /// the model stopped to wait on the user.
     fn entry(&mut self, e: &Entry, out: &mut Vec<Event>) {
         match e.typ.as_str() {
-            "compaction" => out.push(Event::Compacted(Compacted {
-                before: e.tokens_before,
-                ..Compacted::default()
-            })),
+            "model_change" => self.trace.model(&e.provider, &e.model_id),
+            "branch_summary" => self.trace = Default::default(),
+            "compaction" => {
+                self.trace.compacted(e.tokens_before);
+                out.push(Event::Compacted(Compacted {
+                    before: e.tokens_before,
+                    ..Compacted::default()
+                }));
+            }
             "message" if e.message.is_some() => self.message(e, out),
             _ => {}
         }
@@ -205,7 +211,15 @@ impl Run {
             (self.open, self.start, self.tokens) = (true, e.time(), TokenUsage::default());
             self.last.clear();
         }
-        out.extend(m.events(&id));
+        let recorded_at = e.time();
+        let mut events = m.events(&id);
+        self.trace.observe(m, &mut events, None);
+        for mut ev in events {
+            if let Event::Message(message) = &mut ev {
+                message.recorded_at = recorded_at;
+            }
+            out.push(ev);
+        }
         if m.role != "assistant" {
             return;
         }
@@ -221,6 +235,7 @@ impl Run {
             return;
         }
         let mut end = TurnEnd {
+            recorded_at,
             reason: reason(&m.stop_reason),
             text: self.last.clone(),
             cost: self.cost,
@@ -231,7 +246,7 @@ impl Run {
         if m.stop_reason == "error" {
             end.err = m.error_message.clone();
         }
-        let t = e.time();
+        let t = recorded_at;
         if self.start != 0 && t > self.start {
             end.duration = Duration::from_millis((t - self.start) as u64);
         }

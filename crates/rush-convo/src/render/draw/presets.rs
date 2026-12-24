@@ -1043,7 +1043,12 @@ impl<'a> Drawer<'a> {
                     foot.push(dim(&format!(" {s}")));
                 }
             } else if t.end != 0 {
-                foot.push(dim(&format!(" · {}", clock(t.end, self.o.offset(t.end)))));
+                // A quick reply often repeats the time on your bubble.
+                // Keep the end time when it differs or yours had no clock.
+                let same_minute = t.start > 0 && t.start / 60_000 == t.end / 60_000;
+                if !same_minute || !Self::yours(t) || t.command.contains('\n') {
+                    foot.push(dim(&format!(" · {}", clock(t.end, self.o.offset(t.end)))));
+                }
             }
             if t.stopped {
                 foot.push(faint(" · "));
@@ -1488,10 +1493,10 @@ impl<'a> Drawer<'a> {
         let said = t.answer().map(|a| flat(decisions_in(a).0));
         let said = match said {
             Some(w) if !w.is_empty() => sub(&w),
-            _ if t.live => paint(
-                C_ORANGE,
-                &format!("working · {}", self.since(t.start.max(1))),
-            ),
+            _ if t.live && t.start > 0 && t.start < self.o.now => {
+                paint(C_ORANGE, &format!("working · {}", self.since(t.start)))
+            }
+            _ if t.live => paint(C_ORANGE, "working"),
             _ => faint(first_line(unasked(t))),
         };
         let parts = [

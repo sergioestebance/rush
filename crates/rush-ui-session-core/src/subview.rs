@@ -124,7 +124,10 @@ fn home_kind(m: &Model, key: &str) -> String {
 pub fn src_of(m: &Model, key: &str, id: &str) -> Option<DetailSrc> {
     let r = runs_of(m, key)?;
     if let Some(step) = id.strip_prefix(SPAWN_PREFIX) {
-        let s = r.spawns.get(step).filter(|s| !s.path.is_empty())?;
+        let s = r.spawns.get(step)?;
+        if s.path.is_empty() {
+            return r.full.contains_key(id).then_some(DetailSrc::Hosted);
+        }
         let kind = if s.kind.is_empty() {
             home_kind(m, key)
         } else {
@@ -164,6 +167,9 @@ pub fn show_detail(m: &mut Model, key: &str, id: &str, src: DetailSrc, w: usize)
     }
     let live = run_live(m, key, id);
     let mut view = SessionView::new(key.to_string(), Source::Hosted, 0);
+    if let Some(runs) = runs_of(m, key) {
+        view.sess.info.kind = kind_of(runs, &home_kind(m, key), id);
+    }
     super::subpane::prime(&mut view, w, (m.now, m.tick), live, false);
     view.note_drawn();
     let r = &mut conn(m, key).runs;

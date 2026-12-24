@@ -55,7 +55,7 @@ pub fn kids_of(
     let mut found: Vec<(&String, &SpawnRun)> = r
         .spawns
         .iter()
-        .filter(|(_, sp)| !sp.path.is_empty())
+        .filter(|(_, sp)| !sp.path.is_empty() || !sp.hosted.is_empty())
         .collect();
     found.sort_by(|a, b| a.1.born.cmp(&b.1.born).then(a.0.cmp(b.0)));
     for (id, sp) in found {
@@ -78,7 +78,11 @@ pub fn kids_of(
                 id: id.clone(),
                 spawn,
                 sess: r.full.get(&format!("{SPAWN_PREFIX}{id}")).cloned(),
-                live: sp.live,
+                live: if sp.hosted.is_empty() {
+                    step_state(s, &sp.step).1
+                } else {
+                    sp.live
+                },
                 start: sp.born,
             });
     }
@@ -116,7 +120,11 @@ pub fn ran_of(
     reg: &rush_core::adapter::Registry,
 ) -> HashMap<String, rush_convo::render::Spawn> {
     let mut by: HashMap<&str, Vec<&SpawnRun>> = HashMap::new();
-    for sp in r.spawns.values().filter(|sp| !sp.path.is_empty()) {
+    for sp in r
+        .spawns
+        .values()
+        .filter(|sp| !sp.path.is_empty() || !sp.hosted.is_empty())
+    {
         by.entry(sp.step.as_str()).or_default().push(sp);
     }
     let mut out = HashMap::new();
@@ -430,6 +438,9 @@ fn follow_run(
 #[derive(Default)]
 pub struct Reader {
     list: Subagents,
+    /// A replay is shared by the inline row and the detail pane. Read
+    /// again only when the child changes, until a transcript is available.
+    replays: HashMap<String, (Ms, bool, Arc<Session>)>,
     follow: Option<Box<dyn SubagentRuns>>,
     tails: HashMap<String, Followed>,
     /// The tasks' calls the numbers were last worked out for.
@@ -461,6 +472,8 @@ pub enum DetailSrc {
     Transcript { path: String, whole: bool },
     /// Another agent's session, read back by its adapter.
     History { kind: String, path: String },
+    /// A hosted session whose adapter has no transcript.
+    Hosted,
 }
 
 /// The run shown whole: opened in the subagents view, or beside its list
@@ -542,9 +555,7 @@ pub struct Runs {
     pub subs: Vec<Subagent>,
     /// Those listed beside its transcript, as last read.
     pub listed: Vec<Subagent>,
-    /// The hosted spawned agents no step's window holds (hostNone), and
-    /// when the hosted ones were last looked for.
-    pub host_none: HashSet<String>,
+    /// When hosted children were last looked for.
     pub hosted_at: Ms,
     /// Each run's numbers, by its id.
     pub stats: HashMap<String, RunStat>,
@@ -830,7 +841,34 @@ impl Ask {
         let mut r = reader.lock().unwrap_or_else(|e| e.into_inner());
         let mut got = Got::empty(self.now, self.path.clone());
         if let Some((h, parent)) = &self.spawned {
-            got.spawned = Some(h.spawned(parent));
+            let children = h.spawned(parent);
+            for child in &children {
+                let id = format!("{SPAWN_PREFIX}{}", child.id);
+                if child.beside || !child.transcript.is_empty() {
+                    r.replays.remove(&id);
+                    continue;
+                }
+                if r.replays
+                    .get(&id)
+                    .is_some_and(|(at, live, _)| (*at, *live) == (child.updated, child.live))
+                {
+                    continue;
+                }
+                if let Some(session) = h.replay_child(&child.id, &child.kind) {
+                    let session = Arc::new(session);
+                    let ag = super::overview::Agentry {
+                        reg,
+                        kind: &child.kind,
+                    };
+                    got.stats.insert(
+                        id.clone(),
+                        RunStat::of(&session, &self.calls).priced(&session, &ag),
+                    );
+                    got.full.insert(id.clone(), session.clone());
+                    r.replays.insert(id, (child.updated, child.live, session));
+                }
+            }
+            got.spawned = Some(children);
         }
         let hurry = |got: &mut Got| {
             let h = self.hurry.load(Ordering::Relaxed);
@@ -969,6 +1007,18 @@ impl Ask {
             } else {
                 None
             };
+            // A history-backed run already has a full reading here. Use
+            // that same reading for the dock, without a second file read.
+            if !kind.is_empty()
+                && let Some(session) = &s
+                && !session.turns.is_empty()
+            {
+                let ag = super::overview::Agentry { reg, kind };
+                got.stats.insert(
+                    id.clone(),
+                    RunStat::of(session, &self.calls).priced(session, &ag),
+                );
+            }
             r.full.insert(id.clone(), (size, self.now, tailed));
             // One that can't be read isn't asked again until it grows.
             got.full.insert(id.clone(), s.unwrap_or_default());
@@ -1029,7 +1079,9 @@ impl Ask {
 /// Another agent's session read back by its adapter, whole (spawnRun.view's
 /// Sess for an agent not in Claude Code's format).
 fn read_history(reg: &rush_core::adapter::Registry, kind: &str, path: &str) -> Option<Session> {
-    let ad = reg.get(rush_core::adapter::migrated(kind).as_str())?;
+    let ad = reg.session_reader(rush_core::adapter::migrated(kind).as_str(), |a| {
+        a.history_reader().is_some()
+    })?;
     let h = ad.history_reader()?;
     let src = rush_core::adapter::Session {
         kind: rush_core::adapter::Kind::from(kind),
@@ -1038,6 +1090,7 @@ fn read_history(reg: &rush_core::adapter::Registry, kind: &str, path: &str) -> O
     };
     let evs = rush_core::adapter::read_history(h, &src, 0).ok()?;
     let mut s = Session::new();
+    kind.clone_into(&mut s.info.kind);
     for e in &evs {
         s.apply(e, 0);
     }
@@ -1145,12 +1198,26 @@ fn read_detail(
                 Err(e) => DetailGot::Failed(e.to_string()),
             }
         }
+        DetailSrc::Hosted => {
+            r.detail = None;
+            let Some((at, live, session)) = r.replays.get(id) else {
+                return DetailGot::Failed("no conversation available yet".into());
+            };
+            let seen = (id.to_string(), usize::from(*live), *at as u64);
+            if r.hist.as_ref() == Some(&seen) {
+                return DetailGot::History(None);
+            }
+            r.hist = Some(seen);
+            DetailGot::History(Some(Box::new((**session).clone())))
+        }
         DetailSrc::History { kind, path } => {
             r.detail = None;
             if r.hist.as_ref().is_some_and(|(at, ..)| at != id) {
                 r.hist = None;
             }
-            let Some(ad) = reg.get(rush_core::adapter::migrated(kind).as_str()) else {
+            let Some(ad) = reg.session_reader(rush_core::adapter::migrated(kind).as_str(), |a| {
+                a.history_reader().is_some()
+            }) else {
                 return DetailGot::Failed(format!("rush can't read {kind}'s sessions"));
             };
             let Some(h) = ad.history_reader() else {
@@ -1354,8 +1421,7 @@ pub fn step_state(s: &Session, id: &str) -> (String, bool) {
 impl Runs {
     /// What a spawned agent rush hosts does now, as its host says, for
     /// run id: Some("") while it works without saying what; None for any
-    /// other run, or one that has stopped. Its session isn't read here
-    /// when it isn't Claude Code's (Rust-only).
+    /// other run, or one that has stopped without detail.
     pub fn hosted_doing(&self, id: &str) -> Option<String> {
         let r = self.spawns.get(id.strip_prefix(SPAWN_PREFIX)?)?;
         (!r.hosted.is_empty() && (r.live || !r.detail.is_empty()))
@@ -1427,8 +1493,38 @@ impl Runs {
                 self.ask_only(h);
                 continue;
             }
+            // spawnedBy establishes membership even before the launcher
+            // appears, and even for harnesses that never record the call.
+            // Prefer a stable call id to a time match, including on replay.
+            let step = if !h.step.is_empty() {
+                // A background child's call can arrive after it finished.
+                // Keep the id so a later rebuild can attach it directly.
+                h.step.clone()
+            } else if let Some(r) = self
+                .spawns
+                .get(&h.id)
+                .filter(|r| !r.step.is_empty() && s.step_by_call(&r.step).is_some())
+            {
+                r.step.clone()
+            } else {
+                let wins = wins.get_or_insert_with(|| windows(s, now, SPAWN_GRACE));
+                claim(wins, &h.kind, &h.prompt, h.born, false).to_string()
+            };
             if let Some(r) = self.spawns.get_mut(&h.id) {
+                r.step = step;
                 r.missed = 0;
+                if r.path.is_empty() {
+                    r.path = h.transcript;
+                }
+                if r.row.is_empty()
+                    && let Some(row) = spawn_row(&h.profile, &h.session_id)
+                {
+                    links.push(row.clone());
+                    r.row = row;
+                }
+                if !h.model.is_empty() {
+                    r.model = h.model;
+                }
                 r.live = h.live;
                 r.ended = h.ended;
                 r.title = h.title;
@@ -1436,32 +1532,6 @@ impl Runs {
                 r.take_asks(h.needs, h.asking);
                 continue;
             }
-            if self.host_none.contains(&h.id) || h.transcript.is_empty() {
-                self.ask_only(h);
-                continue;
-            }
-            let mut step = h.step.clone();
-            if step.is_empty() || s.step_by_call(&step).is_none() {
-                if !step.is_empty() && s.partial {
-                    self.ask_only(h); // further back than read so far
-                    continue;
-                }
-                let wins = wins.get_or_insert_with(|| windows(s, now, SPAWN_GRACE));
-                step = claim(wins, &h.kind, &h.prompt, h.born, false).to_string();
-            }
-            if step.is_empty() {
-                // Begun outside every window, it stays so.
-                self.host_none.insert(h.id.clone());
-                self.ask_only(h);
-                continue;
-            }
-            // A run now, what it asks is its run's; what was answered of
-            // it as an asker stays answered.
-            let answered = self
-                .askers
-                .remove(&h.id)
-                .map(|a| a.answered)
-                .unwrap_or_default();
             let row = spawn_row(&h.profile, &h.session_id);
             links.extend(row.clone());
             let mut r = SpawnRun {
@@ -1477,7 +1547,6 @@ impl Runs {
                 title: h.title,
                 detail: h.detail,
                 ended: h.ended,
-                answered,
                 row: row.unwrap_or_default(),
                 ..SpawnRun::default()
             };
@@ -1524,7 +1593,10 @@ impl Runs {
             let Some(si) = s.step_by_call(&id) else {
                 continue;
             };
-            let taken = self.spawns.values().any(|x| x.path == f.transcript);
+            let taken = self
+                .spawns
+                .values()
+                .any(|x| x.path == f.transcript || !x.hosted.is_empty() && x.step == id);
             if taken || self.spawns.get(&id).is_some_and(|x| !x.path.is_empty()) {
                 continue;
             }
@@ -1545,7 +1617,11 @@ impl Runs {
                     kind: if kind.is_empty() { sp.kind } else { kind },
                     name: sp.name,
                     prompt: sp.prompt,
-                    model: sp.model,
+                    model: if sp.model.is_empty() {
+                        f.model
+                    } else {
+                        sp.model
+                    },
                     path: f.transcript,
                     born: f.created_at,
                     ..SpawnRun::default()
@@ -1828,7 +1904,14 @@ pub fn refresh(m: &mut Model, key: &str) {
     let kind = a.kind.as_str().to_string();
     let reg = m.reg.clone();
     let claude = reg.reads_as_claude(&kind);
-    let decode = crate::session::decoder(&reg, &kind);
+    // A hosted child can write native transcripts even when its parent
+    // uses a different history format.
+    let decode = if claude {
+        crate::session::decoder(&reg, &kind)
+    } else {
+        reg.native_agent()
+            .and_then(|a| crate::session::decoder(&reg, a.kind().as_str()))
+    };
     let path = a.job.transcript_path.clone();
     let gone = gone(m, key);
     let host_id = a.job.id.clone();
@@ -1922,8 +2005,14 @@ pub fn refresh(m: &mut Model, key: &str) {
     let mut spawn_want = Vec::new();
     if !r.reading {
         let mut has = HashSet::new();
-        for x in r.spawns.values().filter(|x| !x.path.is_empty()) {
-            taken.insert(x.path.clone());
+        for x in r
+            .spawns
+            .values()
+            .filter(|x| !x.path.is_empty() || !x.hosted.is_empty())
+        {
+            if !x.path.is_empty() {
+                taken.insert(x.path.clone());
+            }
             has.insert(x.step.clone());
         }
         let base = if s.info.cwd.is_empty() {
@@ -2428,7 +2517,14 @@ fn took(m: &mut Model, key: &str, got: Got) -> Out {
                 det.view.err = e;
             }
         }
-        if let Some(s) = s {
+        // A hosted background launch returns long before its agent.
+        if let Some(s) = s
+            && !det
+                .id
+                .strip_prefix(SPAWN_PREFIX)
+                .and_then(|id| r.spawns.get(id))
+                .is_some_and(|run| !run.hosted.is_empty() && run.live)
+        {
             end_detail_turn(s, &r.subs, det, got.now);
         }
     }

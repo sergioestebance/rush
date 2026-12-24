@@ -60,6 +60,87 @@ fn cookie(t: &str) -> String {
 }
 
 #[test]
+fn start_choices_are_private_and_loaded_per_agent() {
+    use rush_core::adapter::{
+        self, Choice, Choices, Chooser, Conn, Driver, ModelLister, Sink, StartOptions,
+    };
+    use serde_json::json;
+
+    struct Picker;
+
+    impl Adapter for Picker {
+        fn kind(&self) -> Kind {
+            Kind::from("picker")
+        }
+        fn name(&self) -> String {
+            "Test picker".into()
+        }
+        fn features(&self) -> Features {
+            Features::default()
+        }
+        fn level(&self) -> Level {
+            Level::default()
+        }
+        fn profiles(&self) -> Vec<Profile> {
+            vec![Profile {
+                dir: "/private/profile".into(),
+                ..Profile::default()
+            }]
+        }
+        rush_core::has!(driver: Driver, chooser: Chooser, model_lister: ModelLister);
+    }
+    impl Driver for Picker {
+        fn start(&self, _: StartOptions, _: Arc<dyn Sink>) -> adapter::Result<Box<dyn Conn>> {
+            panic!("browsing agents must never start a session")
+        }
+    }
+    impl Chooser for Picker {
+        fn choices(&self) -> Choices {
+            Choices {
+                efforts: vec![Choice {
+                    id: "high".into(),
+                    ..Choice::default()
+                }],
+                ..Choices::default()
+            }
+        }
+    }
+    impl ModelLister for Picker {
+        fn list_models(&self, p: &Profile) -> Vec<Choice> {
+            assert_eq!(p.dir, "/private/profile");
+            vec![Choice {
+                id: "provider/model".into(),
+                note: "Fast".into(),
+                context: 8192,
+            }]
+        }
+    }
+    let _h = home();
+    let s = server(vec![]);
+    s.reg.register(Picker);
+    s.reg.register(Paged); // a reader without a driver
+    let b = bearer(TOKEN);
+    let headers = [("Authorization", b.as_str())];
+    for path in ["/api/agents", "/api/agents/picker/choices"] {
+        assert_eq!(call(&s, "GET", path, "", &[]).status, 401);
+        assert_eq!(call(&s, "POST", path, "{}", &headers).status, 405);
+    }
+    let get = |path| call(&s, "GET", path, "", &headers);
+    assert_eq!(
+        page_json(get("/api/agents")),
+        json!([{"kind":"picker", "name":"Test picker"}])
+    );
+    assert_eq!(
+        page_json(get("/api/agents/picker/choices")),
+        json!({
+            "models":[{"id":"provider/model","note":"Fast","context":8192}], "efforts":["high"]
+        })
+    );
+    assert_eq!(get("/api/agents/paged/choices").status, 404);
+    assert_eq!(get("/api/agents/missing/choices").status, 404);
+}
+
+#[test]
 fn auth_origin_and_ops() {
     let _h = home();
     let s = server(vec![]);
@@ -370,6 +451,10 @@ enum McpAnswer {
 }
 
 fn fake_host(id: &str, name: &str, cwd: &str) -> FakeHost {
+    fake_host_with_replay(id, name, cwd, Vec::new())
+}
+
+fn fake_host_with_replay(id: &str, name: &str, cwd: &str, replay: Vec<u8>) -> FakeHost {
     let dir = rush_host::dir(id);
     std::fs::create_dir_all(&dir).unwrap();
     let info = Info {
@@ -393,7 +478,8 @@ fn fake_host(id: &str, name: &str, cwd: &str) -> FakeHost {
     std::thread::spawn(move || {
         for c in ln.incoming() {
             let Ok(mut c) = c else { return };
-            let mut l = br#"{"info":"#.to_vec();
+            let mut l = replay.clone();
+            l.extend_from_slice(br#"{"info":"#);
             l.extend(serde_json::to_vec(&i2).unwrap());
             l.extend_from_slice(b",\"type\":\"agtop_info\"}\n");
             let _ = c.write_all(&l);
@@ -540,7 +626,10 @@ fn delete_takes_a_session_whose_pid_another_program_took() {
     let s = Arc::new(s);
     let b = bearer(TOKEN);
     let hdr = [("Authorization", b.as_str())];
-    let mut other = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+    let mut other = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
     let mut info = f.info.clone();
     info.host_pid = other.id() as i64;
     let an_hour_ago = Time::now().to_ms() - 3_600_000;
@@ -559,7 +648,10 @@ fn delete_takes_a_session_whose_pid_another_program_took() {
         "a pid another program took: {}",
         String::from_utf8_lossy(r.bytes())
     );
-    assert!(!rush_host::dir("cafebabe").exists(), "the folder outlived the delete");
+    assert!(
+        !rush_host::dir("cafebabe").exists(),
+        "the folder outlived the delete"
+    );
 }
 
 /// Every control the web app has, sent as the browser would: what reaches
@@ -1056,6 +1148,72 @@ fn a_stopped_hosts_updates() {
 }
 
 #[test]
+fn browser_resumes_a_live_ring_at_the_host_info_boundary() {
+    let _h = home();
+    let s = server(vec![]);
+    let mut replay = rush_host::lines::echo_line("start here", &[], None);
+    replay.push(b'\n');
+    let _host = fake_host_with_replay("aa11aa11", "live", "", replay);
+    let get = |after: &str, n| {
+        let r = call(
+            &s,
+            "GET",
+            "/api/sessions/aa11aa11/events?resume=1",
+            "",
+            &[("Authorization", &bearer(TOKEN)), ("Last-Event-ID", after)],
+        );
+        stream(r, n)
+    };
+    let first = get("", 3);
+    let id = first.lines().find_map(|l| l.strip_prefix("id: ")).unwrap();
+    assert!(
+        first.contains("start here") && first.contains(r#""t":"ready""#),
+        "{first}"
+    );
+    let next = get(id, 2);
+    assert!(
+        next.contains(r#""t":"resume""#) && next.contains(r#""t":"ready""#),
+        "{next}"
+    );
+    assert!(!next.contains("start here") && !next.contains("reset"));
+}
+
+#[test]
+fn browser_reconnect_skips_the_delivered_prefix_and_detects_rewrites() {
+    let _h = home();
+    let id = "1234abcd";
+    let s = paged_server(id, "plain", 3);
+    let get = |after: &str, n| {
+        let r = call(
+            &s,
+            "GET",
+            &format!("/api/sessions/{id}/events?resume=1"),
+            "",
+            &[("Authorization", &bearer(TOKEN)), ("Last-Event-ID", after)],
+        );
+        stream(r, n)
+    };
+    let first = get("", 5);
+    let ids: Vec<_> = first
+        .lines()
+        .filter_map(|l| l.strip_prefix("id: "))
+        .collect();
+    assert_eq!(ids.len(), 3, "{first}");
+    assert!(first.contains(r#""t":"ready""#));
+    let rest = get(ids[1], 3);
+    assert!(
+        rest.contains(r#""t":"resume""#) && rest.contains("line 002"),
+        "{rest}"
+    );
+    assert!(!rest.contains("line 001") && !rest.contains("reset"));
+    assert!(rest.contains(ids[2]));
+    let path = rush_host::dir(id).join("pro/s1.log");
+    std::fs::write(path, "replaced\nline 001\nline 002\n").unwrap();
+    let rewritten = get(ids[2], 1);
+    assert!(rewritten.contains(r#""t":"restart""#), "{rewritten}");
+}
+
+#[test]
 fn the_sessions_stream_starts_with_the_list() {
     let _h = home();
     let s = server(vec![]);
@@ -1081,6 +1239,109 @@ fn the_sessions_stream_starts_with_the_list() {
     assert!(got.starts_with("data: {\"sessions\":["), "{got}");
     assert!(got.contains("\"name\":\"first\""), "{got}");
     assert!(got.contains("\"alive\":false"), "{got}");
+}
+
+/// With ?changes=1 the sessions stream sends the whole list once, then
+/// only the sessions that changed and the ids of those gone.
+#[test]
+fn the_sessions_stream_sends_changes_when_asked() {
+    let _h = home();
+    let s = server(vec![]);
+    let write = |dir: &std::path::Path, id: &str, name: &str| {
+        std::fs::create_dir_all(dir).unwrap();
+        let info = Info {
+            id: id.into(),
+            name: name.into(),
+            state: "idle".into(),
+            updated_at: Time::now(),
+            ..Info::default()
+        };
+        std::fs::write(dir.join("info.json"), serde_json::to_vec(&info).unwrap()).unwrap();
+    };
+    let (a, b) = (rush_host::dir("a5a5a5a5"), rush_host::dir("b5b5b5b5"));
+    write(&a, "a5a5a5a5", "first");
+    write(&b, "b5b5b5b5", "second");
+    // The home is this thread's: the other thread is handed the folders.
+    let later = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(1500));
+        write(&a, "a5a5a5a5", "renamed");
+        std::thread::sleep(Duration::from_millis(2000));
+        std::fs::remove_dir_all(&b).unwrap();
+    });
+    let r = call(
+        &s,
+        "GET",
+        "/api/sessions/stream?changes=1",
+        "",
+        &[("Authorization", &bearer(TOKEN))],
+    );
+    let got = stream(r, 3);
+    later.join().unwrap();
+    let frames: Vec<Value> = got
+        .split("\n\n")
+        .filter_map(|f| f.strip_prefix("data: "))
+        .map(|f| serde_json::from_str(f).unwrap())
+        .collect();
+    assert_eq!(frames.len(), 3, "{got}");
+    let names = |v: &Value| -> Vec<String> {
+        v.as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["name"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let mut all = names(&frames[0]["sessions"]);
+    all.sort();
+    assert_eq!(all, ["first", "second"], "{got}");
+    assert!(frames[1].get("sessions").is_none(), "{got}");
+    assert_eq!(names(&frames[1]["changed"]), ["renamed"], "{got}");
+    assert_eq!(frames[1]["removed"], serde_json::json!([]), "{got}");
+    assert_eq!(frames[2]["changed"], serde_json::json!([]), "{got}");
+    assert_eq!(
+        frames[2]["removed"],
+        serde_json::json!(["b5b5b5b5"]),
+        "{got}"
+    );
+}
+
+/// Without ?changes=1 every change sends the whole list again, as before.
+#[test]
+fn the_sessions_stream_sends_the_whole_list_by_default() {
+    let _h = home();
+    let s = server(vec![]);
+    let a = rush_host::dir("a6a6a6a6");
+    let write = |dir: &std::path::Path, name: &str| {
+        std::fs::create_dir_all(dir).unwrap();
+        let info = Info {
+            id: "a6a6a6a6".into(),
+            name: name.into(),
+            state: "idle".into(),
+            updated_at: Time::now(),
+            ..Info::default()
+        };
+        std::fs::write(dir.join("info.json"), serde_json::to_vec(&info).unwrap()).unwrap();
+    };
+    write(&a, "first");
+    let later = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(1500));
+        write(&a, "renamed");
+    });
+    let r = call(
+        &s,
+        "GET",
+        "/api/sessions/stream",
+        "",
+        &[("Authorization", &bearer(TOKEN))],
+    );
+    let got = stream(r, 2);
+    later.join().unwrap();
+    let frames: Vec<&str> = got
+        .split("\n\n")
+        .filter_map(|f| f.strip_prefix("data: "))
+        .collect();
+    assert_eq!(frames.len(), 2, "{got}");
+    assert!(frames[1].starts_with("{\"sessions\":["), "{got}");
+    assert!(frames[1].contains("\"name\":\"renamed\""), "{got}");
 }
 
 // The fork's server.go:1062 and :910: a session's slash commands reach its
@@ -1969,6 +2230,7 @@ impl HistoryReader for Files {
 fn paged_server(id: &str, kind: &str, lines: usize) -> Arc<Server> {
     let reg = rush_core::adapter::Registry::new();
     reg.register(Paged);
+    reg.register(rush_codex::Codex::with_env("", "", || true));
     reg.register(Files {
         kind: "plain",
         ext: "log",
@@ -2362,4 +2624,164 @@ fn the_feed_is_served() {
         );
         assert_eq!(r.status, 400, "{name}");
     }
+}
+
+#[test]
+fn agents_include_only_this_parents_codex_threads_and_hosted_runs() {
+    let _h = home();
+    let id = "2345abcd";
+    let server = paged_server(id, "codex", 0);
+    let dir = rush_host::dir(id).join("pro/sessions/2026/12/12");
+    std::fs::create_dir_all(&dir).unwrap();
+    for (kid, parent) in [("mine", "s1"), ("other", "s2")] {
+        let records = [
+            serde_json::json!({"type":"session_meta","payload":{"id":kid,"source":{"subagent":{"thread_spawn":{"parent_thread_id":parent,"agent_path":"/root/trace"}}}}}),
+            serde_json::json!({"type":"turn_context","payload":{"model":"gpt-test"}}),
+            serde_json::json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Found the cause"}]}}),
+            serde_json::json!({"type":"event_msg","payload":{"type":"task_complete"}}),
+        ];
+        let mut body = String::new();
+        for mut record in records {
+            record["timestamp"] = "2026-12-12T12:00:00Z".into();
+            body.push_str(&record.to_string());
+            body.push('\n');
+        }
+        std::fs::write(dir.join(format!("rollout-x-{kid}.jsonl")), body).unwrap();
+    }
+    let mut child = Info {
+        id: "abcd1234".into(),
+        kind: "kimi".into(),
+        name: "Review".into(),
+        ..Info::default()
+    };
+    child.meta.insert("spawnedBy".into(), id.into());
+    let home = rush_host::dir(&child.id);
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("info.json"), serde_json::to_vec(&child).unwrap()).unwrap();
+    let get = |suffix: &str| {
+        call(
+            &server,
+            "GET",
+            &format!("/api/sessions/{id}/subagents{suffix}"),
+            "",
+            &[("Authorization", &bearer(TOKEN))],
+        )
+    };
+    let listing = page_json(get(""));
+    let agents = listing["subagents"].as_array().unwrap();
+    assert_eq!(agents.len(), 2, "{listing}");
+    assert_eq!(agents[0]["id"], "mine");
+    assert_eq!(agents[0]["model"], "gpt-test");
+    assert_eq!(agents[0]["description"], "trace");
+    assert_eq!(agents[0]["activity"], "Found the cause");
+    assert_eq!(agents[1]["hosted"], child.id);
+    assert!(
+        page_json(get("/mine/events"))
+            .to_string()
+            .contains("Found the cause")
+    );
+    assert_eq!(get("/other/events").status, 404);
+}
+
+#[test]
+fn a_fresh_browser_load_is_a_page_of_both_live_and_saved_history() {
+    let _h = home();
+    let mut replay = Vec::new();
+    for n in 0..500 {
+        let msg = line_message(format!("line {n:03}").as_bytes());
+        replay.extend(rush_host::lines::event_line(&msg).unwrap());
+        replay.push(b'\n');
+    }
+    let _host = fake_host_with_replay("aa11aa12", "live", "", replay);
+    let s = paged_server("aa11aa13", "plain", 500);
+    let _long = paged_server("aa11aa14", "plain", 700);
+    for (id, total) in [("aa11aa12", 500), ("aa11aa13", 500), ("aa11aa14", 700)] {
+        let get = |suffix: &str, after: &str| {
+            call(
+                &s,
+                "GET",
+                &format!("/api/sessions/{id}/events{suffix}"),
+                "",
+                &[("Authorization", &bearer(TOKEN)), ("Last-Event-ID", after)],
+            )
+        };
+        let first = stream(get("?resume=1&tail=1", ""), 83);
+        assert!(
+            first.contains(r#""t":"ready""#) && first.contains(&format!("line {:03}", total - 1)),
+            "{id}"
+        );
+        assert_eq!(first.matches("id: ").count(), 80);
+        assert!(!first.contains("line 419") && !first.contains("line 000"));
+        let last = first
+            .lines()
+            .filter_map(|l| l.strip_prefix("id: "))
+            .next_back()
+            .unwrap();
+        let next = stream(get("?resume=1&tail=1", last), 2);
+        assert!(next.contains("resume") && next.contains("ready") && !next.contains("line "));
+        let mut cursor = first
+            .lines()
+            .filter_map(|l| l.strip_prefix("data: "))
+            .map(|s| serde_json::from_str::<Value>(s).unwrap())
+            .find(|v| v["t"] == "cut")
+            .unwrap()["e"]["cursor"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let mut at = total - 80;
+        while at > 0 {
+            assert!(cursor.starts_with("replay-") || cursor == "600");
+            let older = page_json(get(&format!("/before?cursor={cursor}&limit=100"), ""));
+            let end = at;
+            let got = older["events"].as_array().unwrap();
+            assert!(
+                !got.is_empty() && got.len() <= 100,
+                "{id} at {at}: {cursor}"
+            );
+            at -= got.len() as i32;
+            assert_eq!(got[0]["e"]["Parts"][0]["Text"], format!("line {at:03}"));
+            assert_eq!(
+                got.last().unwrap()["e"]["Parts"][0]["Text"],
+                format!("line {:03}", end - 1)
+            );
+            cursor = older["cursor"].as_str().unwrap().to_owned();
+            assert_eq!(older["more"], at > 0);
+        }
+    }
+}
+
+#[test]
+fn browser_tail_keeps_outstanding_requests_and_the_latest_large_record() {
+    let _h = home();
+    let s = server(vec![]);
+    let mut replay = Vec::new();
+    let mut append = |event| {
+        replay.extend(rush_host::lines::event_line(&event).unwrap());
+        replay.push(b'\n');
+    };
+    append(Event::TaskStarted(rush_core::event::TaskStarted {
+        id: "still-running".into(),
+        ..Default::default()
+    }));
+    append(Event::Question(rush_core::event::Question {
+        id: "still-open".into(),
+        ..Default::default()
+    }));
+    append(line_message(b"old text"));
+    append(line_message(&vec![b'z'; 270_000]));
+    let _host = fake_host_with_replay("aa11aa15", "live", "", replay);
+    let got = stream(
+        call(
+            &s,
+            "GET",
+            "/api/sessions/aa11aa15/events?resume=1&tail=1",
+            "",
+            &[("Authorization", &bearer(TOKEN))],
+        ),
+        6,
+    );
+    assert!(got.contains("still-running") && got.contains("still-open"));
+    assert!(!got.contains("old text") && got.contains("replay-"));
+    assert!(got.contains(&"z".repeat(270_000)));
+    assert!(got.contains(r#""t":"ready""#));
 }

@@ -17,8 +17,8 @@
 //!
 //! Go reads a turn whole before it gives its events. Here a turn's events
 //! are given as soon as which account of it they come from is known (its
-//! first item says so), so a history read a slice at a time, and one
-//! followed as it grows, gives each event once and never takes one back.
+//! first item says so). At the live edge a follower can also show a
+//! response-only turn, replacing it if richer items arrive later.
 
 use std::io::{self, BufRead, Read};
 use std::time::Duration;
@@ -166,6 +166,15 @@ pub(crate) fn rollout_thread_item(v: &Value) -> Option<ThreadItem> {
             }
         }
         "ImageView" => (t.typ, t.path) = ("imageView".into(), st(v, "path")),
+        // The dynamic call has its own id, distinct from the outer exec
+        // cell. Rush records that exact id on the child as spawnStep.
+        "DynamicToolCall" => {
+            t.typ = "dynamicToolCall".into();
+            t.tool = st(v, "tool");
+            t.arguments = get(v, "arguments").and_then(crate::json::raw_of);
+            t.content_items = content_items(arr(v, "content_items"));
+            t.success = v.get("success").and_then(Value::as_bool);
+        }
         "McpToolCall" => {
             t.typ = "mcpToolCall".into();
             (t.server, t.tool) = (st(v, "server"), st(v, "tool"));
@@ -240,6 +249,7 @@ struct Tagged {
 /// Turns a rollout's lines into events, a turn at a time.
 #[derive(Default)]
 pub(crate) struct Replay {
+    recorded_at: i64,
     out: Vec<Event>,
 
     turn: Vec<Tagged>,
@@ -247,6 +257,10 @@ pub(crate) struct Replay {
     given: usize,
     /// The turn has item_completed records.
     items: bool,
+    /// A follower already showed this turn's responses at EOF.
+    previewed: bool,
+    /// Items superseded responses the follower already showed.
+    pub(crate) needs_reset: bool,
     /// The last turn started, and whether it still runs.
     turn_id: String,
     in_turn: bool,
@@ -274,6 +288,7 @@ impl Replay {
 
     /// Reads one rollout line, already split into its envelope.
     pub fn read(&mut self, l: &Envelope) {
+        self.recorded_at = ms(&l.timestamp);
         let payload = l.payload.map_or("null", RawValue::get);
         match &*l.typ {
             "session_meta" => {
@@ -329,7 +344,12 @@ impl Replay {
         }
     }
 
-    fn add(&mut self, src: Src, ev: Event) {
+    fn add(&mut self, src: Src, mut ev: Event) {
+        match &mut ev {
+            Event::Message(m) => m.recorded_at = self.recorded_at,
+            Event::TurnEnd(e) => e.recorded_at = self.recorded_at,
+            _ => {}
+        }
         self.turn.push(Tagged { src, ev: Some(ev) });
     }
 
@@ -345,7 +365,22 @@ impl Replay {
             }
         }
         self.turn.clear();
-        (self.given, self.items) = (0, false);
+        (self.given, self.items, self.previewed) = (0, false, false);
+    }
+
+    /// A response-only rollout can stay open for the life of a child.
+    /// At EOF make the same choice as a whole read. Keep the turn's
+    /// accounting open for subsequent lines, including task_complete.
+    pub fn take_live(&mut self) -> Vec<Event> {
+        if !self.items
+            && self.turn[self.given..]
+                .iter()
+                .any(|t| t.src == Src::Response)
+        {
+            self.flush();
+            self.previewed = true;
+        }
+        self.take()
     }
 
     /// The events read so far whose place is settled: every ended turn's,
@@ -441,6 +476,7 @@ impl Replay {
                 }
             }
             "item_completed" => {
+                self.needs_reset |= self.previewed;
                 self.items = true;
                 // An item that completes after its turn ended ran beside
                 // the turns after it.
@@ -845,7 +881,7 @@ pub(crate) fn response_call(ri: &Value) -> Call {
                 None => args.get("command").unwrap_or(&Value::Null),
             };
             c.kind = Kind::Shell;
-            c.input.command = argv(cmd);
+            c.input.command = crate::items::script(&argv(cmd));
             c.input.cwd = st(&args, "workdir");
             c.input.timeout = int(&args, "timeout_ms").unwrap_or(0);
         }
@@ -867,6 +903,12 @@ pub(crate) fn response_call(ri: &Value) -> Call {
         }
         "view_image" => {
             (c.kind, c.input.path) = (Kind::Read, local_path(s(&args, "path")));
+        }
+        crate::others::RUN_AGENT => {
+            c.kind = Kind::Subagent;
+            c.input.agent = st(&args, "agent_type");
+            c.input.prompt = st(&args, "message");
+            return c;
         }
         "spawn_agent" => {
             // Its message is kept encrypted: the task names it.
@@ -1422,6 +1464,44 @@ pub(crate) mod tests {
             let got = format!("{} {}", c.name, c.raw.as_ref().unwrap().get());
             assert_eq!(got, want, "{name}");
         }
+    }
+
+    #[test]
+    fn replay_keeps_the_dynamic_agent_call_and_its_result() {
+        let r = Rollout::new(t0())
+            .add("session_meta", meta("parent", "cli".into()))
+            .response(
+                "custom_tool_call",
+                json!({"name":"exec", "call_id":"outer", "input":"tools.run_agent(...)"}),
+            )
+            .item(
+                json!({"type":"DynamicToolCall","id":"exec-child","tool":"run_agent",
+                "arguments":{"agent_type":"opus","message":"review it"},
+                "content_items":[{"type":"inputText","text":"started"}],"success":true}),
+            );
+        let evs = read_rollout(r.text().as_bytes(), 0).unwrap();
+        let parts: Vec<_> = evs
+            .iter()
+            .filter_map(|e| match e {
+                Event::Message(m) => Some(&m.parts),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        let calls: Vec<_> = parts.iter().filter_map(|p| p.call.as_deref()).collect();
+        assert_eq!(calls.len(), 1);
+        let c = calls[0];
+        assert_eq!((c.id.as_str(), c.kind), ("exec-child", Kind::Subagent));
+        assert_eq!(
+            (c.input.agent.as_str(), c.input.prompt.as_str()),
+            ("opus", "review it")
+        );
+        let out = parts.iter().find_map(|p| p.output.as_deref()).unwrap();
+        assert_eq!(
+            (out.call_id.as_str(), out.text.as_str()),
+            ("exec-child", "started")
+        );
+        assert!(!out.is_error);
     }
 
     // children_test.go:TestSpawnAgentChild, its first half.

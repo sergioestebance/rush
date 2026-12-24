@@ -160,6 +160,10 @@ fn follows_and_answers_a_session() {
             .any(|s| matches!(s, Said::Sent { text, .. } if text == "hi")),
         "{seen:?}"
     );
+    let replay = h.replay_child(&st.id, "fake").expect("live replay");
+    assert_eq!(replay.turns.last().unwrap().prompt, "hi");
+    assert!(replay.live().is_some());
+    assert_eq!(replay.tool_calls(), 1);
     link.op(Op::Allow {
         id: "ap1".into(),
         always: false,
@@ -311,6 +315,13 @@ fn hosted_runs_are_the_parents_own() {
     assert!(s.live);
     assert!(s.transcript.ends_with("s-h1.jsonl"), "{}", s.transcript);
     assert!(!s.beside);
+    let mut starting = info("h1", "p", "working");
+    starting.session_id.clear();
+    starting.detail = "reading inputs".into();
+    let early = hosted_runs(&reg, &[starting], "p");
+    assert_eq!(early.len(), 1);
+    assert!(early[0].live && early[0].transcript.is_empty());
+    assert_eq!(early[0].detail, "reading inputs");
     // One its start_agent call started beside it is listed too, as such.
     write("h4", "port the parser");
     let mut sibling = info("h4", "", "working");

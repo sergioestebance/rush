@@ -362,7 +362,13 @@ pub(crate) fn call_of(it: &ThreadItem, raw: Option<RawJson>) -> Option<Call> {
             match it.kind.as_str() {
                 "started" => {
                     (c.name, c.kind) = ("spawn_agent".into(), Kind::Subagent);
-                    (c.input.child, c.input.description) = (it.agent_thread_id.clone(), task);
+                    c.input.child = if it.agent_thread_id.is_empty() {
+                        task.clone()
+                    } else {
+                        it.agent_thread_id.clone()
+                    };
+                    c.input.agent = it.model.clone();
+                    c.input.description = task;
                 }
                 "interacted" => as_claude(&mut c, "SendMessage", &[("to", task.into())]),
                 "interrupted" => as_claude(&mut c, "TaskStop", &[("task_id", task.into())]),
@@ -558,7 +564,7 @@ fn shell_re() -> &'static regex::Regex {
     static RE: OnceLock<regex::Regex> = OnceLock::new();
     RE.get_or_init(|| {
         regex::Regex::new(
-            r#"^(?:\S*/)?(?:ba|z)?sh -l?c (?:'((?:[^']|'\\'')*)'|"((?:[^"\\]|\\.)*)")$"#,
+            r#"(?s)^(?:\S*/)?(?:ba|z)?sh -l?c (?:'((?:[^']|'\\'')*)'|"((?:[^"\\]|\\.)*)")$"#,
         )
         .expect("shell pattern")
     })

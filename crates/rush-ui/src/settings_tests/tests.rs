@@ -1855,7 +1855,7 @@ fn catalog_clicks_move_the_keys_between_the_panes() {
 
 /// Keys › Commands lists rush's # commands as Go's fleetCommands, in
 /// its order without #room, #discuss, #intervene and #broadcast (gone
-/// with rooms: Rust-only), and Rust's #reincarnate and #rehost (47), and
+/// with rooms: Rust-only), plus Rust's #reincarnate, #rehost and #files, and
 /// none of the aliases that stand for one (keybind.go:32-39; sweep 3
 /// P3-10).
 #[test]
@@ -1868,9 +1868,10 @@ fn keys_lists_the_commands_without_their_aliases() {
         .into_iter()
         .filter_map(|a| a.id.strip_prefix("command:"))
         .collect();
-    assert_eq!(names.len(), 47, "{names:?}");
+    assert_eq!(names.len(), 48, "{names:?}");
+    assert!(names.contains(&"files"));
     assert_eq!(names[..3], ["expand", "collapse", "model"]);
-    for alias in ["preset", "profile", "agent", "net", "afk"] {
+    for alias in ["preset", "profile", "agent", "net", "afk", "tmp"] {
         assert!(!names.contains(&alias), "{alias}");
     }
 }
@@ -2127,4 +2128,41 @@ fn usage_gathers_the_rules() {
     assert_eq!(at(&m, "  after").1.shown(), "5 in a row");
     assert!(rows(&m).iter().all(|(l, _)| l != "  longer than"));
     assert!(rows(&m).iter().all(|(l, _)| l != "  or more than"));
+}
+
+#[test]
+fn edit_cancel_and_clear_model_guidance() {
+    let (mut m, _dir) = model(120, 40);
+    set_settings_page(&mut m, PAGE_CONFIG);
+    crate::accounts::accounts(&mut m).read_only = true;
+    m.kept::<State>().listed.insert(
+        "sample".into(),
+        vec![rush_core::adapter::Choice {
+            id: "model/v1".into(),
+            ..Default::default()
+        }],
+    );
+    dialog_mut(&mut m).cell_pick = Some(configpage::CellPick {
+        kind: "sample".into(),
+        id: "sample".into(),
+        h: "native".into(),
+        cursor: 1,
+    });
+    let edit = |m: &mut Model, key: &str, text: &str, end: &str| {
+        dialog_key(m, &Press::of(key).unwrap());
+        assert!(!dialog(m).asking.is_empty());
+        dialog_mut(m).input = text.chars().collect();
+        dialog_key(m, &Press::of(end).unwrap());
+    };
+    edit(&mut m, "g", " UI, , ui, 3D  art, debug ", "enter");
+    edit(&mut m, "c", "main 15m, subagents 5m", "enter");
+    edit(&mut m, "g", "ignore this edit", "esc");
+    let guide = &config(&m).model_guides["sample/model/v1"];
+    assert_eq!(guide.tags, ["UI", "3D art", "debug"]);
+    assert_eq!(guide.cache, "main 15m, subagents 5m");
+    assert!(config(&m).cell_models_of("sample", "native").is_empty());
+    edit(&mut m, "g", "", "enter");
+    assert!(config(&m).model_guides["sample/model/v1"].tags.is_empty());
+    edit(&mut m, "c", "", "enter");
+    assert!(config(&m).model_guides.is_empty());
 }

@@ -147,7 +147,7 @@ impl Info {
     /// (ReadInfo's rule).
     fn settle(&mut self) {
         self.kind = rush_core::adapter::migrated(&self.kind).0;
-        if !host_alive(&self) && !self.sleeping {
+        if !host_alive(self) && !self.sleeping {
             self.state = "stopped".into();
         }
     }

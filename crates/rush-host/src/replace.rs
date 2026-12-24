@@ -84,7 +84,7 @@ fn gone(info: &Info) -> bool {
     if info.host_pid == std::process::id() as i64 {
         return Client::dial(&info.id).map(|c| c.close()).is_err();
     }
-    !crate::host_alive(&info)
+    !crate::host_alive(info)
 }
 
 /// Replaces a busy host from before homes once its turn is done, unless

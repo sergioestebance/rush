@@ -1263,6 +1263,27 @@ impl<'a> Drawer<'a> {
                 left.push_str(" ", Style::default());
                 left.push(faint(&"─".repeat(fill.max(0) as usize)));
                 self.add("", Color::Default, left, Txt::new());
+                if let Some(n) = &compact.next_prompt {
+                    let mut details = format!("next prompt {}", tokens(n.prompt));
+                    if let (Some(read), Some(fresh)) = (n.cached, n.uncached()) {
+                        details.push_str(&format!(
+                            " · {} cached · {} uncached",
+                            tokens(read),
+                            tokens(fresh)
+                        ));
+                    }
+                    if let Some(ms) = n.first_delta_ms {
+                        details.push_str(&format!(" · first output {}", dur(ms as i64)));
+                    }
+                    let color = if n.repeated {
+                        details
+                            .push_str(" · repeated compaction · prompt still ≥90% of prior size");
+                        C_YELLOW
+                    } else {
+                        C_DIM
+                    };
+                    self.prose(&details, 6, color);
+                }
                 if self.o.verbose && !summary.is_empty() {
                     self.prose(summary, 6, C_DIM);
                 }
@@ -1398,6 +1419,43 @@ impl<'a> Drawer<'a> {
         let r = format!("exchange:{}:{}:{}", e.direction, e.id, peer.session_id);
         let open = self.o.open.get(&r).copied().unwrap_or(self.o.verbose);
         let room = (self.cw.min(CAP_ROW) as isize - GUTTER as isize - 4).clamp(20, 96) as usize;
+        // Keep the peer and a preview inline. The same reference still
+        // opens the full card, copies it and jumps to the other session.
+        let inline = e.images.is_empty() && pr_news_parts(&e.text).is_none();
+        if !open && inline {
+            let direction = if e.direction == "sent" {
+                "→ "
+            } else {
+                "← "
+            };
+            let name = first_non_empty(&[&peer.name, &peer.kind, "agent"]);
+            let who = paint(C_TEXT, &one_line(name)).truncate(room / 3, &faint("…"));
+            let head = self
+                .sp(GUTTER)
+                .and(paint(C_BLUE, direction))
+                .and(who)
+                .and(dim(&format!("  {noun}  ")));
+            let hint = if self.o.selected == r {
+                key_hint("space", "expands")
+            } else {
+                faint("▸")
+            };
+            let room = self.cw.saturating_sub(head.width() + hint.width() + 3);
+            let body = exchange_body(e, &e.text);
+            let first = body.trim().lines().next().unwrap_or_default();
+            let preview = self
+                .message_markdown(first, room.max(20) + 8)
+                .into_iter()
+                .find(|line| line.width() > 0)
+                .unwrap_or_else(|| sub(first));
+            self.add(
+                &r,
+                Color::Default,
+                head.and(preview.truncate(room, &faint("…"))),
+                hint,
+            );
+            return;
+        }
         let all = self.message_markdown(&exchange_body(e, &e.text), room);
         let mut more = false;
         let mut rows = if open {
@@ -1437,7 +1495,7 @@ impl<'a> Drawer<'a> {
             foot = foot.and(dim(" · ")).and(key_hint("space", "expands"));
         } else if more {
             foot = foot.and(dim(" · more"));
-        } else if open && all.len() > EXCHANGE_FOLD && picked {
+        } else if open && picked && (inline || all.len() > EXCHANGE_FOLD) {
             foot = foot.and(dim(" · ")).and(key_hint("space", "folds"));
         }
         self.gap();

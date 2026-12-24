@@ -35,6 +35,7 @@ impl Neutral {
     /// apart from these), so they're injected.
     pub(crate) fn message(&mut self, m: Message) -> event::Message {
         let mut out = event::Message {
+            recorded_at: 0,
             role: match m.role {
                 Role::User => "user",
                 Role::Assistant => "assistant",
@@ -46,6 +47,7 @@ impl Neutral {
             parts: Vec::with_capacity(m.blocks.len()),
             tokens: m.usage.as_ref().map(tokens),
             injected: m.role == Role::User,
+            next_prompt: None,
         };
         for b in m.blocks {
             match b.kind {
