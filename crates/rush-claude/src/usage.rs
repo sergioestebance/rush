@@ -622,11 +622,11 @@ pub fn refresh_usage_for(
             let failed = matches!(&e, OauthError::Other(m) if !usage::sign_in_problem(m));
             if !(expired && !f.usage.problem.is_empty()) {
                 u.problem = e.to_string();
-                u.refused_sign_in = if e.refuses_sign_in() {
-                    sent
-                } else {
-                    String::new()
-                };
+            }
+            if e.refuses_sign_in() {
+                // Any other failure says nothing of the sign-in: a refusal
+                // kept stays until a good reading or another's refusal.
+                u.refused_sign_in = sent;
             }
             let at = f.usage.fetched_at;
             let (problem, refused) = (u.problem.clone(), u.refused_sign_in.clone());
@@ -1058,9 +1058,8 @@ mod tests {
     }
 
     // A refusal is kept as the sign-in sent's, named before the ask: a
-    // sign-in stored while it was out isn't the one refused. A refusal of
-    // something other than the sign-in names none, and a good reading
-    // clears it.
+    // sign-in stored while it was out isn't the one refused. An ask that
+    // fails on anything else keeps it; a good reading clears it.
     #[test]
     fn a_refusal_is_the_sign_in_sent() {
         let dir = tempfile::tempdir().unwrap();
@@ -1079,6 +1078,7 @@ mod tests {
         assert_eq!(got.refused_sign_in, "sent");
         let kept = &load_fetched_usage(&path)["k"].usage;
         assert_eq!(kept.refused_sign_in, "sent", "the one stored meanwhile");
+        // A failed ask says nothing about the sign-in: the refusal stays.
         let got = refresh_usage_for(
             &path,
             "k",
@@ -1086,8 +1086,8 @@ mod tests {
             || "sent".into(),
             || Err(OauthError::Other("usage request returned 500".into())),
         );
-        assert_eq!(got.refused_sign_in, "");
-        assert_eq!(load_fetched_usage(&path)["k"].usage.refused_sign_in, "");
+        assert_eq!(got.refused_sign_in, "sent");
+        assert_eq!(load_fetched_usage(&path)["k"].usage.refused_sign_in, "sent");
         record_refusal(&path, "k", "sent", &OauthError::Revoked).unwrap();
         record_usage(
             &path,

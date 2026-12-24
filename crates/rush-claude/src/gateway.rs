@@ -584,6 +584,23 @@ mod tests {
         assert!(signed_out_given(None, Some(&u)), "no sign-in at all");
     }
 
+    // A sign-in refused as another account's stays signed out when the
+    // next ask with it fails on its request: that says nothing of the
+    // sign-in.
+    #[test]
+    fn a_failed_ask_keeps_the_refusal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("usage.json");
+        let c = cred("other-r");
+        let fp = || sign_in_of(&c);
+        crate::usage::refresh_usage_for(&path, "k", false, fp, || Err(OauthError::OtherAccount));
+        crate::usage::refresh_usage_for(&path, "k", false, fp, || {
+            Err(OauthError::Other("usage request failed".into()))
+        });
+        let all = load_fetched_usage(&path);
+        assert!(signed_out_given(Some(&c), all.get("k").map(|f| &f.usage)));
+    }
+
     // A sign-in refused now still reads signed out.
     #[test]
     fn a_sign_in_refused_now_reads_signed_out() {
