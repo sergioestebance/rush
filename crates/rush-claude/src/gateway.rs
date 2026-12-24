@@ -28,7 +28,7 @@ use crate::home::{self, active, has_home, home_of};
 use crate::json::nd;
 use crate::login::{read_creds, signed_in_as, the_vault, usable, with_mcp_logins, write_creds};
 use crate::oauth::{self, CLIENT_ID, OauthError};
-use crate::usage::{load_fetched_usage, login_key};
+use crate::usage::{Usage, load_fetched_usage, login_key, record_refusal};
 
 /// Where Claude Code 2.1.323 sends you to sign in, with `code=true` for
 /// the manual-code flow: the page shows a code to paste back.
@@ -81,6 +81,15 @@ pub fn version_of(cred: &[u8]) -> Ms {
         .unwrap_or(0)
 }
 
+/// Which sign-in cred is, without saying anything of it: hex of the first
+/// 8 bytes of a SHA-256 of its refresh token, "" when it has none.
+pub fn sign_in_of(cred: &[u8]) -> String {
+    oauth::refresh_token(cred)
+        .filter(|r| !r.is_empty())
+        .map(|r| hex(&sha2::Sha256::digest(r.as_bytes())[..8]))
+        .unwrap_or_default()
+}
+
 /// Whether cred can't sign anything in: no refresh token, or one
 /// Anthropic has refused this run.
 pub fn dead(cred: &[u8]) -> bool {
@@ -129,9 +138,14 @@ pub fn put(cfg: &Config, l: &Login, cred: &[u8], new: bool) -> Result<(bool, Ms)
 /// the folder and the vault both get the new one. Its version after.
 pub fn renew_now(cfg: &Config, id: &str) -> Result<Ms, OauthError> {
     let v = the_vault();
+    let mut sent = String::new();
     let res = (|| -> Result<Ms, OauthError> {
         let _unlock = v.lock()?;
-        match place(cfg, id) {
+        let p = place(cfg, id);
+        // The sign-in sent, read under the vault's lock a put waits on: a
+        // refusal is this one's, never one stored after.
+        sent = read(&p, id).map(|c| sign_in_of(&c)).unwrap_or_default();
+        match p {
             Place::Folder(a) => {
                 let _release = oauth::refresh_lock(&a.config_dir, LOCK_WAIT)?;
                 oauth::renew_at(&oauth::token_url(), &|| read_creds(&a), &|b| {
@@ -151,6 +165,11 @@ pub fn renew_now(cfg: &Config, id: &str) -> Result<Ms, OauthError> {
             }
         }
     })();
+    if res == Err(OauthError::Revoked) {
+        // Kept past this run, which alone knows it otherwise (oauth.rs).
+        let path = rush_state::dir().join("usage.json");
+        let _ = record_refusal(&path, &login_key(id), &sent, &OauthError::Revoked);
+    }
     let mut f = json!({"account": login_key(id), "why": "the gateway asked"});
     if let Err(e) = &res {
         f["err"] = json!(e.to_string());
@@ -209,23 +228,28 @@ pub fn usage(id: &str) -> Option<(i64, Ms)> {
         .map(|w| (w.percent.round().clamp(0.0, 100.0) as i64, w.resets_at))
 }
 
-/// Whether login id is signed out: no sign-in it can use, or the last
-/// reading said it was revoked or not signed in.
+/// Whether login id is signed out: no sign-in it can use, or the one it
+/// holds is the very one Anthropic refused last (usage.json's
+/// refusedSignIn). A refusal of an older sign-in says nothing about one
+/// stored since, however it got here: a gateway's put, a renewal, a
+/// sign-in, the folder's own refresh.
 pub fn signed_out(cfg: &Config, id: &str) -> bool {
-    let Some(cred) = credentials(cfg, id) else {
+    let all = load_fetched_usage(&rush_state::dir().join("usage.json"));
+    signed_out_given(
+        credentials(cfg, id).as_deref(),
+        all.get(&login_key(id)).map(|f| &f.usage),
+    )
+}
+
+fn signed_out_given(cred: Option<&[u8]>, kept: Option<&Usage>) -> bool {
+    let Some(cred) = cred else {
         return true;
     };
-    if dead(&cred) {
+    if dead(cred) {
         return true;
     }
-    let all = load_fetched_usage(&rush_state::dir().join("usage.json"));
-    let problem = all
-        .get(&login_key(id))
-        .map(|f| f.usage.problem.to_lowercase())
-        .unwrap_or_default();
-    problem.contains("revoked")
-        || problem.contains("not signed in")
-        || problem.contains("sign in again")
+    let held = sign_in_of(cred);
+    kept.is_some_and(|u| !held.is_empty() && u.refused_sign_in == held)
 }
 
 /// A login's plan as shown: what its sign-in says (subscriptionType),
@@ -516,5 +540,76 @@ mod tests {
         };
         assert_eq!(plan(&l, None), "Pro");
         assert_eq!(plan(&Login::default(), None), "");
+    }
+
+    /// A sign-in with refresh token r, for the signed-out tests.
+    fn cred(r: &str) -> Vec<u8> {
+        format!(
+            r#"{{"claudeAiOauth":{{"accessToken":"t-{r}","refreshToken":"{r}","expiresAt":42}}}}"#
+        )
+        .into_bytes()
+    }
+
+    /// A usage.json entry's reading, from its JSON.
+    fn kept(j: Value) -> Usage {
+        serde_json::from_value(j).unwrap()
+    }
+
+    // A reading that failed on an older sign-in says nothing about the one
+    // signed in since: it's the newer one that's asked about.
+    #[test]
+    fn a_stale_refusal_is_not_the_new_sign_in() {
+        let (old, new) = (cred("old-r"), cred("new-r"));
+        let u = kept(json!({
+            "Problem": "sign-in revoked · l signs in again",
+            "refusedSignIn": sign_in_of(&old),
+        }));
+        assert!(signed_out_given(Some(&old), Some(&u)), "the refused one");
+        assert!(
+            !signed_out_given(Some(&new), Some(&u)),
+            "signed in again since, yet still signed out"
+        );
+    }
+
+    // usage.json entries written before the refusal was kept say which
+    // sign-in in words only, and none has one: they say nothing.
+    #[test]
+    fn an_entry_without_the_refused_sign_in_says_nothing() {
+        let u = kept(json!({
+            "Problem": "rush's sign-in for it is another account's; sign in again",
+            "FetchedAt": "2026-12-16T10:00:00Z",
+        }));
+        assert!(!signed_out_given(Some(&cred("new-r")), Some(&u)));
+        assert!(!signed_out_given(Some(&cred("new-r")), None));
+        assert!(signed_out_given(None, Some(&u)), "no sign-in at all");
+    }
+
+    // A sign-in refused as another account's stays signed out when the
+    // next ask with it fails on its request: that says nothing of the
+    // sign-in.
+    #[test]
+    fn a_failed_ask_keeps_the_refusal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("usage.json");
+        let c = cred("other-r");
+        let fp = || sign_in_of(&c);
+        crate::usage::refresh_usage_for(&path, "k", false, fp, || Err(OauthError::OtherAccount));
+        crate::usage::refresh_usage_for(&path, "k", false, fp, || {
+            Err(OauthError::Other("usage request failed".into()))
+        });
+        let all = load_fetched_usage(&path);
+        assert!(signed_out_given(Some(&c), all.get("k").map(|f| &f.usage)));
+    }
+
+    // A sign-in refused now still reads signed out.
+    #[test]
+    fn a_sign_in_refused_now_reads_signed_out() {
+        let c = cred("now-r");
+        let u = kept(json!({
+            "Problem": "rush's sign-in for it is another account's; sign in again",
+            "refusedSignIn": sign_in_of(&c),
+        }));
+        assert!(signed_out_given(Some(&c), Some(&u)));
+        assert!(signed_out_given(Some(b"{}"), None), "no refresh token");
     }
 }

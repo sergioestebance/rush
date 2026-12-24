@@ -73,6 +73,15 @@ pub struct Usage {
     /// Why no fresh reading: not signed in, expired, rate-limited.
     #[serde(deserialize_with = "nd")]
     pub problem: String,
+    /// The sign-in Anthropic refused (gateway::sign_in_of), when problem
+    /// is about the sign-in itself: it says nothing of one stored since.
+    /// Rust-only.
+    #[serde(
+        rename = "refusedSignIn",
+        deserialize_with = "nd",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub refused_sign_in: String,
     /// Read from Anthropic by rush, not Claude Code's cache.
     #[serde(deserialize_with = "nd")]
     pub fetched: bool,
@@ -516,7 +525,12 @@ pub fn refresh_usage(path: &Path, a: &Account, offline: bool) -> Usage {
         login_key(&who)
     };
     let k = key.clone();
-    refresh_usage_for(path, &key, offline, move || {
+    let signin = || {
+        crate::login::read_creds(a)
+            .map(|c| crate::gateway::sign_in_of(&c))
+            .unwrap_or_default()
+    };
+    refresh_usage_for(path, &key, offline, signin, move || {
         let u = oauth::or_renew(&k, || oauth::fetch_usage(a), || oauth::renew(a))?;
         if !who.is_empty() && u.account_id != who {
             // Its sign-in is another account's than it says: the reading
@@ -537,7 +551,9 @@ pub fn usage_key(a: &Account, u: &Usage) -> String {
     a.config_dir.to_string_lossy().into_owned()
 }
 
-/// refresh_usage for readings kept under key, fetched by fetch. An ask
+/// refresh_usage for readings kept under key, fetched by fetch with the
+/// sign-in signin names (gateway::sign_in_of), taken before it asks: a
+/// refusal is kept as that sign-in's, not one stored while it asked. An ask
 /// that fails on its request (OauthError::Other: no answer, an error
 /// status, one that can't be read) is kept as a failure, and every process
 /// waits usage::backoff of them before asking again; one about the
@@ -548,6 +564,7 @@ pub fn refresh_usage_for(
     path: &Path,
     key: &str,
     offline: bool,
+    signin: impl FnOnce() -> String,
     fetch: impl FnOnce() -> Result<Usage, OauthError>,
 ) -> Usage {
     // One asks at a time, so the others find its reading.
@@ -565,6 +582,7 @@ pub fn refresh_usage_for(
     if !rush_sys::events::net_run(USAGE_JOB) {
         return u; // the network's down: the last reading, until it's back
     }
+    let sent = signin();
     let got = {
         let _deadline = usage::Deadline::start(usage::DEADLINE);
         fetch()
@@ -605,13 +623,21 @@ pub fn refresh_usage_for(
             if !(expired && !f.usage.problem.is_empty()) {
                 u.problem = e.to_string();
             }
-            let (at, problem) = (f.usage.fetched_at, u.problem.clone());
+            if e.refuses_sign_in() {
+                // Any other failure says nothing of the sign-in: a refusal
+                // kept stays until a good reading or another's refusal.
+                u.refused_sign_in = sent;
+            }
+            let at = f.usage.fetched_at;
+            let (problem, refused) = (u.problem.clone(), u.refused_sign_in.clone());
             let _ = update_fetched_usage(path, |all| {
                 let k = all.entry(key.to_string()).or_default();
-                if k.usage.fetched_at != at || (k.usage.problem == problem && !failed) {
+                let same = k.usage.problem == problem && k.usage.refused_sign_in == refused;
+                if k.usage.fetched_at != at || (same && !failed) {
                     return false;
                 }
                 k.usage.problem = problem;
+                k.usage.refused_sign_in = refused;
                 if failed {
                     k.failures += 1;
                     k.failed_at = rush_core::time::now();
@@ -621,6 +647,23 @@ pub fn refresh_usage_for(
             u
         }
     }
+}
+
+/// Keeps beside key's last reading that Anthropic refused the sign-in
+/// sent (gateway::sign_in_of) for why, as refresh_usage_for keeps a
+/// reading's refusal: for a refusal met outside a reading (a renewal the
+/// gateway asked for), so it outlives this run.
+pub fn record_refusal(path: &Path, key: &str, sent: &str, why: &OauthError) -> io::Result<()> {
+    let problem = why.to_string();
+    update_fetched_usage(path, |all| {
+        let k = all.entry(key.to_string()).or_default();
+        if k.usage.problem == problem && k.usage.refused_sign_in == sent {
+            return false;
+        }
+        k.usage.problem = problem;
+        k.usage.refused_sign_in = sent.to_string();
+        true
+    })
 }
 
 /// Holds the lock on asking Anthropic about key, across every rush
@@ -943,9 +986,11 @@ mod tests {
             ..Usage::default()
         };
         record_usage(&path, "k", fresh).unwrap();
-        let got = refresh_usage_for(&path, "k", false, || panic!("asked while fresh"));
+        let got = refresh_usage_for(&path, "k", false, String::new, || {
+            panic!("asked while fresh")
+        });
         assert_eq!(got.plan, "max");
-        let got = refresh_usage_for(&path, "old", false, || {
+        let got = refresh_usage_for(&path, "old", false, String::new, || {
             Err(OauthError::RateLimited(now() + 3_600_000))
         });
         assert!(
@@ -953,11 +998,15 @@ mod tests {
             "{}",
             got.problem
         );
-        let again = refresh_usage_for(&path, "old", false, || panic!("asked while told to wait"));
+        let again = refresh_usage_for(&path, "old", false, String::new, || {
+            panic!("asked while told to wait")
+        });
         assert!(again.problem.starts_with("rate-limited to "));
-        let off = refresh_usage_for(&path, "other", true, || panic!("asked offline"));
+        let off = refresh_usage_for(&path, "other", true, String::new, || {
+            panic!("asked offline")
+        });
         assert_eq!(off, Usage::default());
-        let got = refresh_usage_for(&path, "new", false, || {
+        let got = refresh_usage_for(&path, "new", false, String::new, || {
             Ok(Usage {
                 fetched_at: now(),
                 plan: "pro".into(),
@@ -986,7 +1035,7 @@ mod tests {
         };
         record_usage(&path, "k", last).unwrap();
         let revoked = OauthError::Revoked.to_string();
-        let got = refresh_usage_for(&path, "k", false, || Err(OauthError::Revoked));
+        let got = refresh_usage_for(&path, "k", false, String::new, || Err(OauthError::Revoked));
         assert_eq!(got.problem, revoked);
         let kept = &readings(&path)["k"];
         assert_eq!(
@@ -994,10 +1043,10 @@ mod tests {
             (revoked.as_str(), old),
             "the reason isn't kept with the last reading"
         );
-        let got = refresh_usage_for(&path, "k", false, || Err(OauthError::Expired));
+        let got = refresh_usage_for(&path, "k", false, String::new, || Err(OauthError::Expired));
         assert_eq!(got.problem, revoked);
         assert_eq!(readings(&path)["k"].problem, revoked);
-        let got = refresh_usage_for(&path, "k", false, || {
+        let got = refresh_usage_for(&path, "k", false, String::new, || {
             Ok(Usage {
                 fetched_at: now(),
                 plan: "max".into(),
@@ -1006,6 +1055,70 @@ mod tests {
         });
         assert_eq!(got.problem, "");
         assert_eq!(readings(&path)["k"].problem, "");
+    }
+
+    // A refusal is kept as the sign-in sent's, named before the ask: a
+    // sign-in stored while it was out isn't the one refused. An ask that
+    // fails on anything else keeps it; a good reading clears it.
+    #[test]
+    fn a_refusal_is_the_sign_in_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("usage.json");
+        let stored = std::cell::RefCell::new("sent");
+        let got = refresh_usage_for(
+            &path,
+            "k",
+            false,
+            || stored.borrow().to_string(),
+            || {
+                *stored.borrow_mut() = "stored-meanwhile";
+                Err(OauthError::OtherAccount)
+            },
+        );
+        assert_eq!(got.refused_sign_in, "sent");
+        let kept = &load_fetched_usage(&path)["k"].usage;
+        assert_eq!(kept.refused_sign_in, "sent", "the one stored meanwhile");
+        // A failed ask says nothing about the sign-in: the refusal stays.
+        let got = refresh_usage_for(
+            &path,
+            "k",
+            false,
+            || "sent".into(),
+            || Err(OauthError::Other("usage request returned 500".into())),
+        );
+        assert_eq!(got.refused_sign_in, "sent");
+        assert_eq!(load_fetched_usage(&path)["k"].usage.refused_sign_in, "sent");
+        record_refusal(&path, "k", "sent", &OauthError::Revoked).unwrap();
+        record_usage(
+            &path,
+            "k",
+            Usage {
+                fetched_at: now(),
+                ..Usage::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(load_fetched_usage(&path)["k"].usage.refused_sign_in, "");
+    }
+
+    // A renewal's refusal outlives the run that met it: read back as
+    // another run reads it, with none of this run's refusals in memory,
+    // the file still names the sign-in refused.
+    #[test]
+    fn a_refusal_outlives_the_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("usage.json");
+        let cred =
+            br#"{"claudeAiOauth":{"accessToken":"t","refreshToken":"gone-r","expiresAt":42}}"#;
+        let fp = crate::gateway::sign_in_of(cred);
+        assert!(!oauth::refused(cred), "not refused in this run's memory");
+        record_refusal(&path, "login:x", &fp, &OauthError::Revoked).unwrap();
+        let b = fs::read(&path).unwrap();
+        let again: BTreeMap<String, FetchedUsage> = serde_json::from_slice(&b).unwrap();
+        let u = &again["login:x"].usage;
+        assert_eq!(u.refused_sign_in, fp);
+        assert_eq!(u.problem, OauthError::Revoked.to_string());
+        assert!(!fp.is_empty() && !String::from_utf8_lossy(&b).contains("gone-r"));
     }
 
     // An ask whose request fails is kept as a failure in usage.json, and
@@ -1023,7 +1136,7 @@ mod tests {
         };
         record_usage(&path, "k", last).unwrap();
         let fail = || Err::<Usage, _>(OauthError::Other("usage request returned 500".into()));
-        let got = refresh_usage_for(&path, "k", false, fail);
+        let got = refresh_usage_for(&path, "k", false, String::new, fail);
         assert_eq!(
             (got.problem.as_str(), got.plan.as_str()),
             ("usage request returned 500", "max")
@@ -1031,7 +1144,9 @@ mod tests {
         let kept = load_fetched_usage(&path)["k"].clone();
         assert_eq!((kept.failures, kept.usage.fetched_at), (1, old));
         assert_ne!(kept.failed_at, 0);
-        let got = refresh_usage_for(&path, "k", false, || panic!("asked while backing off"));
+        let got = refresh_usage_for(&path, "k", false, String::new, || {
+            panic!("asked while backing off")
+        });
         assert_eq!(got.problem, "usage request returned 500");
         // As though the failure was 6 minutes ago: 5 are up, and the
         // second failure waits 10.
@@ -1047,12 +1162,14 @@ mod tests {
             .unwrap();
         };
         failed_ago(6 * 60_000);
-        refresh_usage_for(&path, "k", false, fail);
+        refresh_usage_for(&path, "k", false, String::new, fail);
         assert_eq!(load_fetched_usage(&path)["k"].failures, 2);
         failed_ago(6 * 60_000);
-        refresh_usage_for(&path, "k", false, || panic!("asked within 10 minutes"));
+        refresh_usage_for(&path, "k", false, String::new, || {
+            panic!("asked within 10 minutes")
+        });
         failed_ago(11 * 60_000);
-        let got = refresh_usage_for(&path, "k", false, || {
+        let got = refresh_usage_for(&path, "k", false, String::new, || {
             Ok(Usage {
                 fetched_at: now(),
                 plan: "max".into(),
