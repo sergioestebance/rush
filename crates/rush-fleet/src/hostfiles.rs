@@ -97,7 +97,7 @@ impl Hosts for InfoFiles {
                 continue;
             };
             let Some(info) = &c.info else { continue };
-            let dead = info.state != "stopped" && !host_alive(&info);
+            let dead = info.state != "stopped" && !host_alive(info);
             same = same && dead == c.dead;
             c.dead = dead;
             if info.is_remote() {

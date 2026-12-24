@@ -91,6 +91,32 @@ speed or memory claim has a number behind it.
 | `rush-testenv` | tests only: every test process in a throwaway home (see "Tests never reach the real home") | — |
 | `rush-efficiency` | where tokens go: transcripts read into hourly figures on threads of its own (a Store, its cache Go's), the savers and what they changed, findings, and the advisor's record, digest, briefs and passes (a model's call behind `advisor::Ask`) | `internal/efficiency`, `internal/advisor`, `adapters/claude/efficiency.go` |
 
+The [web app](docs/remote.md) filters session snapshots before nesting
+runs, keeps unchanged rows and folds across snapshots, and paints streamed
+Markdown once per animation frame. It reads the selected machine's installed
+agents through `rush_host::kind::installed` and asks only the selected adapter
+for choices. The picker uses its `Chooser`, then a `ModelLister` on its first
+profile for account-specific models. Codex offers the configured model even
+without a cache, while leaving typed ids open. Kimi lists its configured
+default first. GLM and DeepSeek expose the same provider ids in Pi as in
+Claude Code. Only the GLM pair in Claude Code advertises its 1M window.
+
+The browser opts into SSE checkpoints. Each completed message, sent prompt
+and turn end extends an ordered digest. A reconnect with a matching
+`Last-Event-ID` keeps the displayed history and resumes after that record.
+A changed prefix or shifted replay window starts a fresh snapshot. The
+host's first info line ends replay, so opening a long session lands at
+the newest message in one paint. A fresh browser view asks for `tail=1`.
+The server scans the local replay but sends at most 80 settled records
+targeting 256 KiB, plus current state and unfinished text. A single larger
+record stays whole. Earlier pages name the last omitted record by digest,
+then use the transcript cursor once the replay is exhausted. No browser
+transcript cache is needed. The Agents tab combines live subagent
+tasks with Claude sidechains, Codex thread spawns indexed by profile and
+parent in the rollout head cache, and hosted sessions linked by `spawnedBy`.
+A Codex collab spawn can name its receiver only at completion, when rush
+binds the original call to the child and starts tracking its turns.
+
 `rush pr` and `rush watch` are library entry points (`pr_cmd`,
 `watch_cmd`; `*_in` with an `Env` for tests). gh is one trait
 (`rush_watch::gh::Gh`, a fake per test thread with `set_thread_gh`), so
@@ -161,6 +187,16 @@ Claude, fleet, the other adapters) builds on these.
   ran with their own sessions (`render::Child`): one found draws its
   steps under its row while it works or once opened, and what it said
   back as its body; several are a row each under the step (Go's fan). An
+  explicit host parent keeps the child in the subagents view even
+  before its launch step arrives. A known call id takes precedence
+  over timing. A background child stays live after its launcher returns.
+  Codex replays the inner dynamic `run_agent` call id and result, as it
+  does live. With no transcript the reader uses the host
+  replay, or the last saved answer while asleep. An explicit session id
+  also unfolds that row for a single monitoring command. `session read`
+  keeps the parent’s follow-ups and the child’s replies with their peer
+  labels, deduplicating the replay and archived exchanges. A one-shot
+  `--render` stops following a live host at the first info after replay. An
   opened spawn_agent row names the agent alone, its task under it
   (spawnName, brief). `Options::kind` is the session's own harness
   (session.rs, Go's kindOf). `Session::watch_shells` and `running_part`
@@ -305,6 +341,21 @@ Claude, fleet, the other adapters) builds on these.
   behind it. The host says each ask still open again after every turn's
   end, and a trim puts the latest line of each open ask back at the
   ring's end (rush-host `server/openasks.rs`; Go let both go).
+- **The split view keeps the Rush bottle.** Beside it the place tabs
+  come first, their pages next and fleet counts below. The conversation
+  gives the title and state room before adding an optional handle.
+  The connection hint leaves the harness name to the agent label.
+  When no host supplies a kind, the opening card uses the provider
+  that listed the session.
+  Ordinary agent exchanges fold to one selectable row each. Opening one
+  shows the full card. Images and pull request news keep their own views.
+- **A session belongs to its provider and profile.** For a capability
+  the provider leaves to its harness, the registry uses that harness's
+  reader in the provider's own folder. A shared plan home is listed once.
+  A hosted child can show its work before its session file arrives. Its
+  host id holds its place as the transcript and session link become
+  available. Task progress fills the dock until a reading can supply
+  activity, step counts and timings.
 - **A subagent's ask is its parent's.** A spawned agent waiting on you
   is folded under its parent like one at work (Go kept it a row of its
   own): the parent's row is blocked on it, saying who asks what, and
@@ -438,14 +489,27 @@ Claude, fleet, the other adapters) builds on these.
   does; any other by its own `HistoryFollower` (`worker::spawn_history`,
   through `fswait::follow`; `Note::History { events, reset, more }`),
   else read once by its `HistoryReader`, each slice sent once the next
-  is read so the last says it's the last. History events carry no times
-  yet, so they are applied as of time 0. `SessionView::caught_up` is
+  is read so the last says it's the last. Codex and Pi preserve saved
+  message and turn-end times during local history replay. A live host's
+  clock still wins. With no known start the header shows the state alone. `SessionView::caught_up` is
   whether the reading has reached what's written: a transcript's turn
   is ended for a stopped agent only then (between two slices it's still
   being read), and an adapter's history's never by the list (Go's
   followTail needs a tail). A reset keeps the info the host saved.
   rush-ui and rush-fleet don't depend on rush-claude (only their tests
   do); the binary does, to register it and for `--dump`'s daemon column.
+- **Pi compaction.** Rush links a compaction to the next successful
+  top-level reply with measured prompt usage on the same model and branch.
+  The next prompt includes new input and cache reads and writes, excluding
+  generated output. It can include intervening tool results, so it stays
+  separate from the size immediately after compaction, which Pi leaves
+  unknown. The transcript and `rush why` (`compaction-prompt`) report
+  counts and, when available live, time from Pi's turn start to its first
+  nonempty text, thinking or tool delta. Missing cache counts stay unknown.
+  Two compactions at most ten measured replies apart with each next prompt
+  at least 90% of its prior size trigger a warning. A smaller result resets
+  the warning. Pi file replay rebuilds counts on the selected branch without
+  inventing timings. A new RPC connection starts with no pending measurement.
 - **Riders start through their harness.** An adapter that runs a
   provider in another's program (Ollama in Claude Code, Codex, Pi,
   Vibe; the cross pairs) holds the registry and starts a session by
@@ -537,8 +601,10 @@ Claude, fleet, the other adapters) builds on these.
   rollout tells a turn twice (response_items and item_completed items);
   Go reads a turn whole to choose, so its follower gives the whole
   history every time. Here a turn's events are given as soon as which
-  telling they come from is settled (its first item says), so history
-  slices and a Follow give each event once and never take one back. The
+  telling they come from is settled (its first item says). At the live
+  end of a file a follower also shows an unfinished response-only turn,
+  including child activity. If its first item arrives later the follower
+  resets once to replace those responses with the richer items. The
   live Conn's reader thread pushes into the sink as it reads; the sink is
   told `ended` once the app-server's output ends. Until `start`
   returns, what is said waits in the Conn, then goes on in order; a
@@ -2290,7 +2356,27 @@ worktrees and anything with uncommitted work in `.claude/worktrees` or
 `$RUSH_KEEP`, never `$TMPDIR`, and `$RUSH_KEEP` for what's looked at
 again (30 days).
 Plugins keep theirs in `$RUSH_PLUGIN_DATA` as before. Projects › clean
-doesn't list kept folders yet, nor does the Overview show `$RUSH_KEEP`.
+doesn't list kept folders yet.
+
+**Agent files** (rush-ui-cmdbar `files/`, Rust-only). Overview › Scratch ›
+Browse files or `#files` (`#tmp`) shows the open or selected agent's
+outputs. `#files all` includes every local agent in the list. With no
+selection that is the default. Peer and remote sessions stay on their
+own machines. The sheet reads the host's TMPDIR, the harness's scratch
+folders, the session's keep link and specific paths recorded as writes
+elsewhere in system temp. It never sweeps the system temp folder. On
+open and on r a worker walks breadth first, skipping symlinks and common
+build and cache directories. A partial scan is labelled at 100,000
+entries or 5,000 files. It sorts by modification time, newest first.
+
+The list and preview sit side by side, stacked below 76 cells. [ and ]
+filter by kind, / searches paths and sources, v expands the preview,
+and page up/down scroll it. A worker draws the selected image as Kitty
+graphics or blocks, text or Markdown from the first 64 KiB, or a still
+from macOS Quick Look for movies, documents and other image formats.
+An overwritten image is read afresh on refresh. Enter opens the original
+in its app, space opens Quick Look, f reveals it and c copies its path.
+Closing the sheet leaves no watcher running.
 
 ## One answer for a memory (Rust-only)
 
@@ -2822,6 +2908,23 @@ Full detail is in `docs/native-agents.md`.
 - **Codex** gets a `run_agent` dynamic tool on `thread/start` and answers `item/tool/call` itself, with no extra hop.
 
 Every other harness with MCP is told rush's `spawn_agent` is its own subagents (`OTHERS_NOTE`). Pi and Antigravity keep their shell stand-ins.
+
+**Model tags and cache advice.** In Harnesses › Config open a cell and
+select a model. `g` edits the tasks it suits, separated by commas. `c`
+edits a note about cache windows and waiting. A blank answer clears that
+field. `Config.modelGuides` stores both under provider/model, shared by
+harnesses and billing methods. A current versioned Claude id resolves to
+its matching Claude Code alias. `agents::runners_of` puts these preferences
+in the descriptions used by native tools, MCP and shell instructions.
+The caller chooses a model. Tier selection and quota checks stay the same.
+
+The host tells every session to keep long waits with the lead and use
+background completion notices. It distinguishes Claude Code's usual 1h
+main cache from its native subagent cache, using the same 5m/1h choice and
+environment precedence as the gate. A child hosted by rush has its own
+main conversation. Native Claude workers and hosted children receive
+the model's cache note too. These are planning hints. Actual cache writes
+and the keep-warm rules below still determine when rush intervenes.
 
 **Tiers.** `others::place` puts a model in a tier (top, workhorse, quick) with traits (long-context, vision, cheap) based on the words in its id. `Config.modelTiers` overrides that, and it's set in Settings › Config with `t`.
 
@@ -4066,6 +4169,16 @@ is made. Everything below is in `rush_ui::frame`.
   (`testdata/wide`), and the editor's JSON problems against jsontext's.
   A link's text is clickable in the terminal through rush-draw's OSC 8
   (see Links).
+- **Provider usage and conversation density** (Rust-only). The top bar's
+  Every account segment groups readings by provider, active account
+  first and bold, using each account's first window or its cash balance.
+  Single-plan providers such as Kimi supply their own row. GLM in several
+  harnesses contributes the newest reading for its shared plan. Names
+  give way to glyphs, then a count of further providers, as space runs
+  out. The conversation title and speaker omit a handle that just repeats
+  the title. Overview still has it. Tabs lose counts before whole tabs
+  slide out of view, keeping the active tab and its underline together.
+  Chat omits the second timestamp when both bubbles share a minute.
 - **The bars** (`screens/bars`, bars.go, bars_quiet.go, usagebar.go,
   header_context.go). The top bar is the frame's `top_bar`: its lines
   down the header's right a row each (`top::top_rights`; the plan alone

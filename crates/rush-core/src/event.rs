@@ -149,6 +149,9 @@ pub struct Delta {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "PascalCase")]
 pub struct Message {
+    /// Timestamp from a saved history. Live events use the host's clock.
+    #[serde(skip)]
+    pub recorded_at: Ms,
     /// user, assistant
     pub role: String,
     #[serde(rename = "ID")]
@@ -158,12 +161,33 @@ pub struct Message {
     #[serde(with = "wire::nullvec")]
     pub parts: Vec<Part>,
     pub tokens: Option<TokenUsage>,
+    /// Only on the first measured reply following a compaction.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_prompt: Option<Box<NextPrompt>>,
     #[serde(skip_serializing_if = "is_false")]
     pub injected: bool,
 }
 
 fn is_false(b: &bool) -> bool {
     !*b
+}
+
+/// The next request can include new user messages and tool output. Keep
+/// it separate from Compacted::after, the size immediately after compaction.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "PascalCase")]
+pub struct NextPrompt {
+    pub before: i64,
+    pub prompt: i64,
+    pub cached: Option<i64>,
+    pub first_delta_ms: Option<u64>,
+    pub repeated: bool,
+}
+
+impl NextPrompt {
+    pub fn uncached(&self) -> Option<i64> {
+        self.cached.map(|read| self.prompt - read)
+    }
 }
 
 /// One part of a Message.
@@ -324,6 +348,9 @@ pub struct Status {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "PascalCase")]
 pub struct TurnEnd {
+    /// Timestamp from a saved history. Live events use the host's clock.
+    #[serde(skip)]
+    pub recorded_at: Ms,
     /// done, interrupted, max_turns, error, ...
     pub reason: String,
     /// What went wrong, if something did.

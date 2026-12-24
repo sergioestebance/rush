@@ -244,6 +244,7 @@ pub struct Compacted {
     pub trigger: Box<str>,
     pub before: i64,
     pub after: i64,
+    pub next_prompt: Option<event::NextPrompt>,
 }
 
 /// You, sending mid-turn.
@@ -688,6 +689,11 @@ impl Session {
     /// Folds one event from any agent into the session at time now (0 when
     /// unknown): Go's Apply of an event.Event, and applyNeutral.
     pub fn apply(&mut self, ev: &Event, now: Ms) {
+        let now = match ev {
+            Event::Message(m) if now == 0 => m.recorded_at,
+            Event::TurnEnd(e) if now == 0 => e.recorded_at,
+            _ => now,
+        };
         self.applied += 1;
         self.saw(now);
         if let Some(i) = self.live_idx()
@@ -727,6 +733,7 @@ impl Session {
                     trigger: e.trigger.as_str().into(),
                     before: e.before,
                     after: e.after,
+                    next_prompt: None,
                 },
                 now,
             ),
@@ -1144,6 +1151,22 @@ impl Session {
             && let Some(p) = parent
         {
             t = self.steps[p as usize].turn.map(|x| x as usize);
+        }
+        if !sub && let Some(next) = &m.next_prompt {
+            // The first attempt may have been interrupted. Its compaction
+            // can be in the preceding turn. Ring replay can omit it entirely.
+            for turn in self.turns.iter_mut().rev() {
+                if let Some(compact) = turn.items.iter_mut().rev().find_map(|item| match item {
+                    Item::Compact { compact, .. } => Some(compact),
+                    _ => None,
+                }) {
+                    if compact.before == next.before && compact.next_prompt.is_none() {
+                        compact.next_prompt = Some((**next).clone());
+                        turn.touch();
+                    }
+                    break;
+                }
+            }
         }
         if let Some(u) = &m.tokens {
             self.request(m, parent, now);
@@ -1987,6 +2010,7 @@ fn compact_ask(t: &mut Turn) {
             trigger: format!("by {by}").into(),
             before: 0,
             after: 0,
+            next_prompt: None,
         }),
         summary: summary.to_owned(),
     });

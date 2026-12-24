@@ -90,7 +90,7 @@ fn is_zero_f(n: &f64) -> bool {
 /// A session as a plugin sees it.
 pub(crate) fn session_of(i: &Info) -> Session {
     let mut state = i.state.clone();
-    if !crate::host::host_alive(&i) {
+    if !crate::host::host_alive(i) {
         state = "stopped".into();
     }
     let g = crate::watch::git_of(&i.cwd);
@@ -569,7 +569,7 @@ impl Runner {
             .hosts
             .list()
             .iter()
-            .filter(|i| i.started_by == p.name && crate::host::host_alive(&i))
+            .filter(|i| i.started_by == p.name && crate::host::host_alive(i))
             .count();
         if live >= MAX_LIVE {
             return Err(denied(&format!("it already has {live} sessions running")));

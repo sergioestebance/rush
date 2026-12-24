@@ -322,7 +322,8 @@ pub fn started_after(pid: Pid, after_ms: i64) -> bool {
     if after_ms <= 0 {
         return false;
     }
-    let Some(since) = started(pid).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()) else {
+    let Some(since) = started(pid).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+    else {
         return false;
     };
     i64::try_from(since.as_millis()).is_ok_and(|ms| ms > after_ms + REUSED_PID_SLACK_MS)

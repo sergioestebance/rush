@@ -91,7 +91,7 @@ impl Config {
 /// host did, as a host writes its info once it runs. Either is a host
 /// gone with the restart.
 pub fn running(info: &Info) -> bool {
-    if info.host_pid == std::process::id() as i64 || !crate::host_alive(&info) {
+    if info.host_pid == std::process::id() as i64 || !crate::host_alive(info) {
         return false;
     }
     // Linux counts a start in hundredths from a boot time in whole seconds.
@@ -684,15 +684,27 @@ impl Lister {
             };
             // What's asked of it: its Info's, else its HostInfo's.
             let kept = self.host_at.get(id).and_then(|&i| prev.get(i));
-            let (stopped, pid, updated, remote) = match (&c.info, c.hosted.then_some(kept).flatten()) {
-                (Some(i), _) => (i.state == "stopped", i.host_pid, i.updated_at.to_ms(), i.is_remote()),
-                (None, Some(h)) => (h.state == "stopped", i64::from(h.host_pid), h.updated_at, h.is_remote()),
-                (None, None) => continue,
-            };
+            let (stopped, pid, updated, remote) =
+                match (&c.info, c.hosted.then_some(kept).flatten()) {
+                    (Some(i), _) => (
+                        i.state == "stopped",
+                        i.host_pid,
+                        i.updated_at.to_ms(),
+                        i.is_remote(),
+                    ),
+                    (None, Some(h)) => (
+                        h.state == "stopped",
+                        i64::from(h.host_pid),
+                        h.updated_at,
+                        h.is_remote(),
+                    ),
+                    (None, None) => continue,
+                };
             // A lost one wasn't stopped when it was lost; a pid handed out
             // again since its host last published is not its host.
             let dead = (c.lost || !stopped)
-                && !(crate::alive(pid) && !rush_sys::proc::started_after(pid as rush_sys::proc::Pid, updated));
+                && !(crate::alive(pid)
+                    && !rush_sys::proc::started_after(pid as rush_sys::proc::Pid, updated));
             if c.lost && !dead {
                 c.info = read_kept(id, awake); // its host is back: as it is
                 c.hosted = false;
@@ -849,7 +861,7 @@ fn sweep_over(
         if i.state == "stopped" || i.sleeping || !i.stale(installed) {
             continue;
         }
-        if alive && !crate::host_alive(&i) {
+        if alive && !crate::host_alive(i) {
             continue; // lost: listed again, it's stopped (revive::lose)
         }
         let cfg = read_config(&i.id);

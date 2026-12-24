@@ -23,7 +23,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -37,6 +37,7 @@ use rush_host::{Away, Info};
 use rush_state::Time;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::config::{Config, current, hex, rand_bytes};
 use crate::ctx::Ctx;
@@ -296,6 +297,7 @@ pub struct Server {
     /// The sessions whose host from before mcp ops waits for its turn to
     /// end, to be restarted with MCP servers (quietRestarts).
     quiet_restarts: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    hosts: Mutex<rush_host::Lister>,
     pub(crate) pairs: PairCodes,
     pub(crate) devs: Devices,
     pub(crate) live: LiveConns,
@@ -322,6 +324,7 @@ impl Server {
             quiet_poll: Duration::from_secs(1),
             restart_mcp: None,
             quiet_restarts: Arc::default(),
+            hosts: Mutex::default(),
             pairs: PairCodes::default(),
             devs: Devices::default(),
             live: LiveConns::default(),
@@ -442,6 +445,10 @@ impl Server {
         }
         match segs.as_slice() {
             ["api", "machines"] => allow(get, "GET, HEAD").unwrap_or_else(|| self.machines()),
+            ["api", "agents"] => allow(get, "GET, HEAD").unwrap_or_else(|| self.agents()),
+            ["api", "agents", kind, "choices"] if !kind.is_empty() => {
+                allow(get, "GET, HEAD").unwrap_or_else(|| self.agent_choices(kind))
+            }
             ["api", "sessions"] => match m {
                 "GET" | "HEAD" => self.list(),
                 "POST" => self.start_session(r),
@@ -567,11 +574,54 @@ impl Server {
         write_json(&out)
     }
 
+    // A read never signs an agent in. Only ask the selected agent for
+    // models: a lister can talk to a local model server.
+    fn agents(&self) -> Response {
+        let agents: Vec<_> = rush_host::kind::installed(&self.reg)
+            .into_iter()
+            .map(|a| json!({"kind": a.kind().as_str(), "name": a.name()}))
+            .collect();
+        write_json(&agents)
+    }
+
+    fn agent_choices(&self, kind: &str) -> Response {
+        let Some(a) = rush_host::kind::installed(&self.reg)
+            .into_iter()
+            .find(|a| a.kind().as_str() == kind)
+        else {
+            return fail(404, "agent unavailable on this machine");
+        };
+        let mut choices = self.reg.choices_of(kind).unwrap_or_default();
+        if choices.models.is_empty()
+            && let Some(lister) = a.model_lister()
+            && let Some(profile) = self.reg.profiles_of(&a).first()
+        {
+            choices.models = lister.list_models(profile);
+        }
+        let models: Vec<_> = choices
+            .models
+            .iter()
+            .map(|m| json!({"id": m.id, "note": m.note, "context": m.context}))
+            .collect();
+        let efforts: Vec<_> = choices.efforts.iter().map(|e| &e.id).collect();
+        write_json(&json!({"models": models, "efforts": efforts}))
+    }
+
+    /// Session lists and the Agents tab share parsed info files. Lister
+    /// checks the directory and file metadata for changes on each call.
+    fn hosts(&self) -> Arc<Vec<Arc<Info>>> {
+        self.hosts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .list_shared()
+    }
+
     /// This machine's sessions, each with whether its host is running.
     pub fn sessions(&self) -> Vec<Session> {
-        rush_host::list()
-            .into_iter()
+        self.hosts()
+            .iter()
             .map(|info| {
+                let info = Info::clone(info);
                 let alive = rush_host::host_alive(&info);
                 Session { info, alive }
             })
@@ -796,7 +846,7 @@ impl Server {
         let info = rush_host::read_info(id);
         let mut woke = false;
         let mut err: Option<String> = None;
-        let running = info.as_ref().is_ok_and(|i| rush_host::host_alive(&i));
+        let running = info.as_ref().is_ok_and(rush_host::host_alive);
         // A send wakes a stopped session, and so does an mcp op: the
         // servers are kept with it, for its agent's next start.
         if (o.op == "send" || mcp) && !running {
@@ -1121,6 +1171,13 @@ impl Server {
             return fail(404, "no such session");
         }
         let full = r.query_get("full").as_deref() == Some("1");
+        let resume = r.query_get("resume").as_deref() == Some("1");
+        let tail = resume && !full && r.query_get("tail").as_deref() == Some("1");
+        let mut after = if resume {
+            r.header("last-event-id").to_owned()
+        } else {
+            String::new()
+        };
         let (id, ctx, reg) = (id.to_string(), r.ctx.clone(), self.reg.clone());
         let mut resp = Response::stream(
             200,
@@ -1140,19 +1197,35 @@ impl Server {
                     };
                     if rush_host::host_alive(&info) {
                         if let Ok(c) = rush_host::Client::dial(&id) {
-                            send(w, "reset", &Value::Null);
-                            let mut emit = |b: Vec<u8>| {
-                                sse(w, Some(&b));
-                            };
-                            let from = ring_from(&info);
-                            if from.is_zero() {
-                                // The ring holds the whole conversation.
-                            } else if full {
-                                send_history(&reg, &info, from, full, &mut emit);
+                            let mut replay = Replay::begin(w, resume, &after, tail);
+                            if resume {
+                                // The bundled web app's checkpointed stream (?resume=1).
+                                if !info.replay_from.is_zero() {
+                                    history_events(
+                                        &reg,
+                                        &info,
+                                        info.replay_from,
+                                        full,
+                                        &mut |t, b| {
+                                            replay.event(w, t, &b);
+                                        },
+                                    );
+                                }
                             } else {
-                                send_file_tail(&reg, &info, from, &mut emit);
+                                let mut emit = |b: Vec<u8>| {
+                                    sse(w, Some(&b));
+                                };
+                                let from = ring_from(&info);
+                                if from.is_zero() {
+                                    // The ring holds the whole conversation.
+                                } else if full {
+                                    send_history(&reg, &info, from, full, &mut emit);
+                                } else {
+                                    send_file_tail(&reg, &info, from, &mut emit);
+                                }
                             }
-                            let ok = pump(&ctx, &c, w, !full);
+                            let ok = pump(&ctx, &c, w, !full && !resume, &mut replay);
+                            after = replay.last;
                             c.close();
                             if !ok || ctx.done() {
                                 return;
@@ -1160,46 +1233,67 @@ impl Server {
                             shown = None;
                         }
                     } else {
-                        // Polls the info file each second while the host is down.
-                        let updated = if info.updated_at.is_zero() {
-                            Time::from_unix(1, 0)
+                        // Polls the info file each second while the host is down:
+                        // the bundled web app's checkpointed stream (?resume=1),
+                        // or the catch-up every other client reads.
+                        if resume {
+                            if shown.is_none_or(|s| s != info.updated_at) {
+                                let mut replay = Replay::begin(w, true, &after, tail);
+                                let data = serde_json::to_value(&info).unwrap_or(Value::Null);
+                                history_events(&reg, &info, Time::default(), full, &mut |t, b| {
+                                    replay.event(w, t, &b);
+                                });
+                                if !replay.finish(w) || !send(w, "info", &data) {
+                                    return;
+                                }
+                                after = replay.last;
+                                shown = Some(info.updated_at);
+                            } else if n.is_multiple_of(15) && !sse(w, None) {
+                                return;
+                            }
                         } else {
-                            info.updated_at
-                        };
-                        let info_v = serde_json::to_value(&info).unwrap_or(Value::Null);
-                        match stopped_update(shown, updated, full) {
-                            Catchup::Whole => {
-                                send(w, "reset", &Value::Null);
-                                send(w, "info", &info_v);
-                                // Its slash commands, as its agent last listed them.
-                                if let Some(list) = rush_host::commands::read_commands(&id)
-                                    && let Ok(b) =
-                                        event::marshal(&Event::Commands(event::Commands { list }))
-                                {
-                                    sse(w, Some(b.as_bytes()));
+                            let updated = if info.updated_at.is_zero() {
+                                Time::from_unix(1, 0)
+                            } else {
+                                info.updated_at
+                            };
+                            let info_v = serde_json::to_value(&info).unwrap_or(Value::Null);
+                            match stopped_update(shown, updated, full) {
+                                Catchup::Whole => {
+                                    send(w, "reset", &Value::Null);
+                                    send(w, "info", &info_v);
+                                    // Its slash commands, as its agent last listed them.
+                                    if let Some(list) = rush_host::commands::read_commands(&id)
+                                        && let Ok(b) =
+                                            event::marshal(&Event::Commands(event::Commands {
+                                                list,
+                                            }))
+                                    {
+                                        sse(w, Some(b.as_bytes()));
+                                    }
+                                    let mut emit = |b: Vec<u8>| {
+                                        sse(w, Some(&b));
+                                    };
+                                    if full {
+                                        send_history(&reg, &info, Time::default(), full, &mut emit);
+                                    } else {
+                                        send_file_tail(&reg, &info, Time::default(), &mut emit);
+                                    }
+                                    if !full && !sse(w, Some(&synced_frame())) {
+                                        return;
+                                    }
                                 }
-                                let mut emit = |b: Vec<u8>| {
-                                    sse(w, Some(&b));
-                                };
-                                if full {
-                                    send_history(&reg, &info, Time::default(), full, &mut emit);
-                                } else {
-                                    send_file_tail(&reg, &info, Time::default(), &mut emit);
+                                Catchup::Info => {
+                                    send(w, "info", &info_v);
                                 }
-                                if !full && !sse(w, Some(&synced_frame())) {
-                                    return;
+                                Catchup::Nothing => {
+                                    if n.is_multiple_of(15) && !sse(w, None) {
+                                        return;
+                                    }
                                 }
                             }
-                            Catchup::Info => {
-                                send(w, "info", &info_v);
-                            }
-                            Catchup::Nothing => {
-                                if n.is_multiple_of(15) && !sse(w, None) {
-                                    return;
-                                }
-                            }
+                            shown = Some(updated);
                         }
-                        shown = Some(updated);
                     }
                     n += 1;
                     if !ctx.sleep(Duration::from_secs(1)) {
@@ -1232,17 +1326,72 @@ impl Server {
         let Ok(info) = rush_host::read_info(id) else {
             return empty();
         };
-        let Some((a, s)) = agent_session(&self.reg, &info) else {
+        let cur = r.query_get("cursor");
+        if let Some(end) = cur.as_deref().and_then(|c| c.strip_prefix("replay-")) {
+            if end.len() != 32 || !end.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return fail(400, "bad cursor");
+            }
+            if let Some(page) = self.replay_page(&info, end, limit) {
+                return page;
+            }
+            // The ring rolled over or the host went to sleep. Fall back
+            // to the transcript, where the browser deduplicates the seam.
+            return self.transcript_page(&info, None, limit);
+        }
+        self.transcript_page(&info, cur.as_deref(), limit)
+    }
+
+    // Replay cursors name the last omitted record. Read up to it on the
+    // machine, without copying the entire ring to the phone or storing it
+    // between requests. Appends after that point cannot shift a page.
+    fn replay_page(&self, info: &Info, end: &str, limit: usize) -> Option<Response> {
+        let mut page = BrowserPage::default();
+        let mut hash = Sha256::new();
+        let mut found = false;
+        let live = rush_host::alive(info.host_pid);
+        if !live || !info.replay_from.is_zero() {
+            let before = if live {
+                info.replay_from
+            } else {
+                Time::default()
+            };
+            history_events(&self.reg, info, before, false, &mut |t, b| {
+                if !found {
+                    found = page.scan(&mut hash, end, limit, t, b);
+                }
+            });
+        }
+        if live && !found {
+            let c = rush_host::Client::dial(&info.id).ok()?;
+            while let Ok(l) = c.lines.recv_timeout(Duration::from_secs(5)) {
+                if let Some((t, b)) = wire_event(&l) {
+                    if t == "info" {
+                        break;
+                    }
+                    found = page.scan(&mut hash, end, limit, t, b);
+                    if found {
+                        break;
+                    }
+                }
+            }
+        }
+        found.then(|| page.json())
+    }
+
+    fn transcript_page(&self, info: &Info, cur: Option<&str>, limit: usize) -> Response {
+        let empty = || write_json(&json!({ "events": [], "more": false }));
+        let Some((a, s)) = agent_session(&self.reg, info) else {
             return empty();
         };
-        let cur = r.query_get("cursor");
-        if let Some(w) = a.history_window() {
+        if let Some(w) = a.history_window()
+            && !s.transcript.is_empty()
+        {
             // The byte cursor: <end>-<at>, the transcript's length where
             // paging began and the line to read down to.
             let size = std::fs::metadata(&s.transcript)
                 .map(|m| m.len())
                 .unwrap_or(0);
-            let (end, at) = match cur.as_deref() {
+            let (end, at) = match cur {
                 None => (size, size),
                 Some(c) => match parse_cursor(c) {
                     Some(x) if x.1 <= x.0 => x,
@@ -1290,7 +1439,7 @@ impl Server {
             // pages so far have covered. Numbered from the end, so a read
             // capped to what a page needs stays put; what's appended
             // while paging moves a page of these adapters' sessions.
-            let drop = match cur.as_deref() {
+            let drop = match cur {
                 None => 0,
                 Some(c) => match c.trim().parse::<usize>() {
                     Ok(n) => n,
@@ -1303,7 +1452,7 @@ impl Server {
                 .history(&s, 0, rush_core::adapter::SLICE, &mut |slice| {
                     for ev in slice {
                         keep.push_back(ev);
-                        if keep.len() > drop + limit {
+                        if keep.len() > drop.saturating_add(limit) {
                             keep.pop_front();
                             below = true;
                         }
@@ -1423,31 +1572,78 @@ impl Server {
         }))
     }
 
-    /// The session's subagents as Claude Code records them beside its
-    /// transcript, with what each last said.
+    /// Claude sidechains, native child threads and sessions hosted by
+    /// rush (including a different agent started through run_agent).
     fn subagents(&self, id: &str) -> Response {
         if !valid_id(id) {
             return fail(404, "no such session");
         }
-        let empty = || write_json(&json!({ "subagents": [] }));
         let Ok(info) = rush_host::read_info(id) else {
-            return empty();
+            return write_json(&json!({ "subagents": [] }));
         };
-        let Some((_, s)) = agent_session(&self.reg, &info) else {
-            return empty();
-        };
-        let list = rush_convo::list_subagents(&s.transcript);
-        let out: Vec<Value> = list
+        let mut out = Vec::new();
+        if let Some((a, s)) = agent_session(&self.reg, &info) {
+            if !s.transcript.is_empty() {
+                for sa in rush_convo::list_subagents(&s.transcript) {
+                    out.push(json!({
+                        "id": sa.id, "type": sa.typ, "description": sa.description,
+                        "model": sa.model, "depth": sa.depth, "toolUseId": sa.tool_use_id,
+                        "born": sa.born, "modified": sa.modified, "size": sa.size,
+                        "activity": last_said(&sa.path),
+                    }));
+                }
+            }
+            if let Some(finder) = a.child_finder() {
+                for mut child in finder.children(&s.profile, &s.id) {
+                    let mut activity = String::new();
+                    if let Some(reader) = a.tail_reader()
+                        && let Ok((events, _)) = reader.history_tail(&child, 64 << 10)
+                    {
+                        for ev in events {
+                            match ev {
+                                Event::Init(i) if !i.model.is_empty() => child.model = i.model,
+                                Event::Message(m) if m.role == "assistant" => {
+                                    if !m.model.is_empty() {
+                                        child.model = m.model;
+                                    }
+                                    for p in m.parts {
+                                        if p.kind == event::PartKind::Text
+                                            && !p.text.trim().is_empty()
+                                        {
+                                            activity = p.text.trim().chars().take(200).collect();
+                                        }
+                                    }
+                                    child.state.clear();
+                                }
+                                Event::TurnEnd(t) => {
+                                    child.state =
+                                        if t.err.is_empty() { "done" } else { "failed" }.into()
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    out.push(json!({
+                        "id": child.id, "type": child.name, "description": child.detail,
+                        "model": child.model, "state": child.state, "activity": activity,
+                        "born": child.created_at, "modified": child.updated_at,
+                    }));
+                }
+            }
+        }
+        for child in self
+            .hosts()
             .iter()
-            .map(|sa| {
-                json!({
-                    "id": sa.id, "type": sa.typ, "description": sa.description,
-                    "model": sa.model, "depth": sa.depth, "toolUseId": sa.tool_use_id,
-                    "born": sa.born, "modified": sa.modified, "size": sa.size,
-                    "activity": last_said(&sa.path),
-                })
-            })
-            .collect();
+            .filter(|c| c.meta.get("spawnedBy") == Some(&info.id))
+        {
+            out.push(json!({
+                "id": format!("host-{}", child.id), "hosted": child.id,
+                "toolUseId": child.meta.get("spawnStep"),
+                "type": child.kind, "description": child.name, "model": child.model,
+                "state": child.state, "activity": child.detail, "born": child.started_at.to_ms(),
+                "modified": child.updated_at.to_ms(),
+            }));
+        }
         write_json(&json!({ "subagents": out }))
     }
 
@@ -1464,10 +1660,26 @@ impl Server {
         let Some((a, s)) = agent_session(&self.reg, &info) else {
             return empty();
         };
-        let Some(sa) = rush_convo::list_subagents(&s.transcript)
-            .into_iter()
-            .find(|x| x.id == sub)
-        else {
+        // Resolve the id under this parent. A thread id supplied by a
+        // browser is never itself a transcript path or a global lookup.
+        let native = a.child_finder().and_then(|finder| {
+            finder
+                .children(&s.profile, &s.id)
+                .into_iter()
+                .find(|kid| kid.id == sub)
+        });
+        let ss = if let Some(child) = native {
+            child
+        } else if !s.transcript.is_empty()
+            && let Some(sa) = rush_convo::list_subagents(&s.transcript)
+                .into_iter()
+                .find(|x| x.id == sub)
+        {
+            AgentSession {
+                transcript: sa.path,
+                ..AgentSession::default()
+            }
+        } else {
             return fail(404, "no such subagent");
         };
         let Some(hr) = a.history_reader() else {
@@ -1478,10 +1690,6 @@ impl Server {
             .and_then(|l| l.trim().parse::<usize>().ok())
             .unwrap_or(200)
             .clamp(1, 1000);
-        let ss = AgentSession {
-            transcript: sa.path.clone(),
-            ..AgentSession::default()
-        };
         let mut keep: VecDeque<Event> = VecDeque::new();
         let _ = hr.history(&ss, 0, rush_core::adapter::SLICE, &mut |slice| {
             for ev in slice {
@@ -1961,20 +2169,288 @@ pub(crate) fn sse_headers(r: &mut Response) {
 pub(crate) fn sse(w: &mut dyn Write, data: Option<&[u8]>) -> bool {
     match data {
         None => w.write_all(b": \n\n").is_ok(),
-        Some(d) => {
-            let mut b = Vec::with_capacity(d.len() + 8);
-            b.extend_from_slice(b"data: ");
-            b.extend_from_slice(d);
-            b.extend_from_slice(b"\n\n");
-            w.write_all(&b).is_ok()
+        Some(d) => sse_data(w, None, d),
+    }
+}
+
+// The HTTP writer flushes on every write. Send the id and payload in
+// one frame so checkpointing adds no extra flushes.
+fn sse_data(w: &mut dyn Write, id: Option<&str>, data: &[u8]) -> bool {
+    let mut b = Vec::with_capacity(data.len() + 8 + id.map_or(0, |s| s.len() + 5));
+    if let Some(id) = id {
+        b.extend_from_slice(b"id: ");
+        b.extend_from_slice(id.as_bytes());
+        b.push(b'\n');
+    }
+    b.extend_from_slice(b"data: ");
+    b.extend_from_slice(data);
+    b.extend_from_slice(b"\n\n");
+    w.write_all(&b).is_ok()
+}
+
+const BROWSER_RECORDS: usize = 80;
+const BROWSER_BYTES: usize = 256 << 10;
+
+fn checkpoint(hash: &mut Sha256, kind: &str, data: &[u8]) -> Option<String> {
+    if !matches!(kind, "message" | "turn_end" | "sent") {
+        return None;
+    }
+    hash.update((data.len() as u64).to_be_bytes());
+    hash.update(data);
+    Some(hex(&hash.clone().finalize()[..16]))
+}
+
+/// One page of the host ring and the saved transcript together. Keep
+/// the newest record even if it alone is larger than the byte budget.
+/// The digest still covers the full prefix, so an ordinary reconnect
+/// can continue across the boundary of the page first shown.
+#[derive(Default)]
+struct BrowserPage {
+    records: VecDeque<(String, Vec<u8>)>,
+    bytes: usize,
+    cursor: String,
+    more: bool,
+    // The latest plan, open questions and current tasks survive the
+    // window. Keep their order relative to the messages they update.
+    state: BTreeMap<(String, String), (usize, usize, Vec<u8>)>,
+    sequence: usize,
+    position: usize,
+    partial: String,
+}
+
+impl BrowserPage {
+    fn cut(&mut self, data: &[u8]) {
+        self.more = true;
+        if let Ok(v) = serde_json::from_slice::<Value>(data)
+            && let Some(cursor) = v["e"]["cursor"].as_str()
+        {
+            self.cursor = cursor.to_owned();
         }
+    }
+
+    fn scan(&mut self, hash: &mut Sha256, end: &str, limit: usize, t: &str, data: Vec<u8>) -> bool {
+        if t == "cut" {
+            self.cut(&data);
+        }
+        let Some(id) = checkpoint(hash, t, &data) else {
+            return false;
+        };
+        let found = id == end;
+        self.push_record(id, data, limit);
+        found
+    }
+
+    fn push_record(&mut self, id: String, data: Vec<u8>, limit: usize) {
+        self.partial.clear();
+        self.bytes += data.len();
+        self.position += 1;
+        self.records.push_back((id, data));
+        while self.records.len() > 1 && (self.records.len() > limit || self.bytes > BROWSER_BYTES) {
+            let (id, data) = self.records.pop_front().unwrap();
+            self.bytes -= data.len();
+            self.cursor = format!("replay-{id}");
+            self.more = true;
+        }
+    }
+
+    fn state(&mut self, t: &str, data: &[u8]) {
+        let key = match t {
+            "cut" => {
+                self.cut(data);
+                return;
+            }
+            "delta" => {
+                if let Ok(Event::Delta(d)) = event::unmarshal(data)
+                    && d.kind == event::PartKind::Text
+                {
+                    self.partial.push_str(&d.text);
+                }
+                return;
+            }
+            "plan" | "background" | "error" => (t.to_owned(), String::new()),
+            "question" | "approval" | "answered" | "approval_cancelled" | "task_started"
+            | "task_updated" | "task_progress" | "task_done" | "call_updated" => {
+                let Ok(v) = serde_json::from_slice::<Value>(data) else {
+                    return;
+                };
+                let e = &v["e"];
+                let id = e["ID"]
+                    .as_str()
+                    .or_else(|| e["Call"]["ID"].as_str())
+                    .unwrap_or_default()
+                    .to_owned();
+                match t {
+                    "question" | "approval" => ("ask".into(), id),
+                    "answered" | "approval_cancelled" => {
+                        self.state.remove(&("ask".into(), id));
+                        return;
+                    }
+                    "task_started" => {
+                        self.state.remove(&("task_progress".into(), id.clone()));
+                        self.state.remove(&("task_updated".into(), id.clone()));
+                        (t.to_owned(), id)
+                    }
+                    "task_done" => ("task_updated".into(), id),
+                    _ => (t.to_owned(), id),
+                }
+            }
+            _ => return, // stamps, archived exchanges and other events the browser never draws
+        };
+        self.sequence += 1;
+        self.state
+            .insert(key, (self.position, self.sequence, data.to_vec()));
+    }
+
+    fn send(self, w: &mut dyn Write) -> bool {
+        if self.more && !sse(w, Some(&tagged("cut", &json!({"cursor":self.cursor})))) {
+            return false;
+        }
+        let first = self.position - self.records.len();
+        let mut state: Vec<_> = self
+            .state
+            .into_iter()
+            .filter_map(|((kind, _), (pos, seq, data))| {
+                if pos < first && matches!(kind.as_str(), "call_updated" | "error") {
+                    return None;
+                }
+                Some((pos, seq, data))
+            })
+            .collect();
+        state.sort_by_key(|(_, seq, _)| *seq);
+        let mut state = state.into_iter().peekable();
+        for (n, (id, b)) in self.records.into_iter().enumerate() {
+            while state.peek().is_some_and(|(pos, _, _)| *pos <= first + n) {
+                if !sse(w, Some(&state.next().unwrap().2)) {
+                    return false;
+                }
+            }
+            if !sse_data(w, Some(&id), &b) {
+                return false;
+            }
+        }
+        for (_, _, b) in state {
+            if !sse(w, Some(&b)) {
+                return false;
+            }
+        }
+        self.partial.is_empty()
+            || sse(
+                w,
+                Some(&tagged("delta", &json!({"Kind":0,"Text":self.partial}))),
+            )
+    }
+
+    fn json(self) -> Response {
+        let events: Vec<Value> = self
+            .records
+            .into_iter()
+            .filter_map(|(_, b)| serde_json::from_slice(&b).ok())
+            .collect();
+        write_json(&json!({"events":events, "more":self.more, "cursor":self.cursor}))
+    }
+}
+
+/// Browser SSE checkpoints. A host drops deltas as each message settles
+/// and sends fresh info after its ring. Hash the durable conversation in
+/// order, including repeated identical messages, independent of those
+/// temporary lines. Never buffer the ring or trust an offset from a client.
+struct Replay {
+    enabled: bool,
+    replaying: bool,
+    after: String,
+    last: String,
+    hash: Sha256,
+    page: Option<BrowserPage>,
+    failed: bool,
+}
+
+impl Replay {
+    fn begin(w: &mut dyn Write, enabled: bool, after: &str, tail: bool) -> Self {
+        let failed = after.is_empty()
+            && !sse(
+                w,
+                Some(if enabled {
+                    br#"{"t":"reset","e":{"replay":true}}"#
+                } else {
+                    br#"{"e":null,"t":"reset"}"#
+                }),
+            );
+        Self {
+            enabled,
+            replaying: true,
+            after: after.into(),
+            last: String::new(),
+            hash: Sha256::new(),
+            page: (tail && after.is_empty()).then(BrowserPage::default),
+            failed,
+        }
+    }
+
+    fn event(&mut self, w: &mut dyn Write, t: &str, data: &[u8]) -> bool {
+        if self.failed {
+            return false;
+        }
+        if !self.enabled {
+            self.failed = !sse(w, Some(data));
+            return !self.failed;
+        }
+        let id = checkpoint(&mut self.hash, t, data);
+        let checkpoint = id.is_some();
+        if let Some(id) = id {
+            self.last = id;
+        }
+        if let Some(page) = self.page.as_mut() {
+            if checkpoint {
+                page.push_record(self.last.clone(), data.to_vec(), BROWSER_RECORDS);
+            } else {
+                page.state(t, data);
+            }
+            return true;
+        }
+        if !self.after.is_empty() {
+            if checkpoint && self.last == self.after {
+                self.after.clear();
+                self.failed = !sse(w, Some(br#"{"t":"resume"}"#));
+            }
+        } else {
+            self.failed = !sse_data(w, checkpoint.then_some(self.last.as_str()), data);
+        }
+        !self.failed
+    }
+
+    fn finish(&mut self, w: &mut dyn Write) -> bool {
+        if self.failed {
+            return false;
+        }
+        if !self.enabled || !self.replaying {
+            return true;
+        }
+        self.replaying = false;
+        if !self.after.is_empty() {
+            // A rewrite or rolling window changed the prefix. Ask for a
+            // fresh snapshot, clearing EventSource's automatic cursor.
+            sse_data(w, Some(""), br#"{"t":"restart"}"#);
+            return false;
+        }
+        if let Some(page) = self.page.take()
+            && !page.send(w)
+        {
+            return false;
+        }
+        sse(w, Some(br#"{"t":"ready"}"#))
     }
 }
 
 /// Passes a host's lines on as events until the host or the client goes;
 /// false is the client gone. With sync, synced follows the first info,
 /// the end of the host's replay (the fork's server.go:994, pump).
-fn pump(ctx: &Ctx, c: &rush_host::Client, w: &mut dyn Write, mut sync: bool) -> bool {
+fn pump(
+    ctx: &Ctx,
+    c: &rush_host::Client,
+    w: &mut dyn Write,
+    mut sync: bool,
+    replay: &mut Replay,
+) -> bool {
     use std::sync::mpsc::RecvTimeoutError;
     let keep = Duration::from_secs(15);
     let mut last = std::time::Instant::now();
@@ -1985,10 +2461,14 @@ fn pump(ctx: &Ctx, c: &rush_host::Client, w: &mut dyn Write, mut sync: bool) -> 
         // Waits a second at a time, to see the end.
         match c.lines.recv_timeout(Duration::from_secs(1)) {
             Ok(l) => {
-                if let Some(b) = wire_line(&l)
-                    && !sse(w, Some(&b))
-                {
-                    return false;
+                if let Some((t, b)) = wire_event(&l) {
+                    // write_client ends the initial replay with its info.
+                    if t == "info" && !replay.finish(w) {
+                        return false;
+                    }
+                    if !replay.event(w, t, &b) {
+                        return false;
+                    }
                 }
                 if sync && matches!(rush_host::decode(&l), Ok(rush_host::lines::Line::Info(_))) {
                     sync = false;
@@ -2011,9 +2491,13 @@ fn pump(ctx: &Ctx, c: &rush_host::Client, w: &mut dyn Write, mut sync: bool) -> 
 
 /// A host's line as the web app reads it, None for what it has no use for.
 pub fn wire_line(l: &[u8]) -> Option<Vec<u8>> {
+    wire_event(l).map(|(_, bytes)| bytes)
+}
+
+fn wire_event(l: &[u8]) -> Option<(&'static str, Vec<u8>)> {
     use rush_host::lines::Line;
     let (t, e) = match rush_host::decode(l).ok()? {
-        Line::Event(ev) => return event::marshal(&ev).ok().map(String::into_bytes),
+        Line::Event(ev) => return Some((ev.name()?, event::marshal(&ev).ok()?.into_bytes())),
         Line::Info(i) => ("info", serde_json::to_value(&*i).ok()?),
         Line::Answered(id) => ("answered", json!({ "ID": id })),
         Line::Error(e) => ("error", json!({ "Error": e })),
@@ -2027,13 +2511,12 @@ pub fn wire_line(l: &[u8]) -> Option<Vec<u8>> {
         ),
         Line::Stamp(t) => ("stamp", json!({ "At": t })),
         Line::Commands(list) => {
-            return event::marshal(&Event::Commands(event::Commands { list }))
-                .ok()
-                .map(String::into_bytes);
+            let ev = Event::Commands(event::Commands { list });
+            return Some((ev.name()?, event::marshal(&ev).ok()?.into_bytes()));
         }
         _ => return None,
     };
-    Some(tagged(t, &e))
+    Some((t, tagged(t, &e)))
 }
 
 /// How many of a transcript's last events a stream starts with, and how
@@ -2157,6 +2640,36 @@ pub fn send_history(
     full: bool,
     emit: &mut dyn FnMut(Vec<u8>),
 ) {
+    // A bare cut, as before history_events gave count-based tails a
+    // cursor for the bundled web app.
+    history_events(reg, info, before, full, &mut |t, b| {
+        if t == "cut" {
+            emit(br#"{"t":"cut"}"#.to_vec());
+        } else {
+            emit(b);
+        }
+    })
+}
+
+/// A frame's "t", the event's name.
+fn frame_kind(b: &[u8]) -> String {
+    #[derive(Deserialize)]
+    struct Tagged {
+        #[serde(default)]
+        t: String,
+    }
+    serde_json::from_slice::<Tagged>(b)
+        .map(|f| f.t)
+        .unwrap_or_default()
+}
+
+fn history_events(
+    reg: &Registry,
+    info: &Info,
+    before: Time,
+    full: bool,
+    emit: &mut dyn FnMut(&str, Vec<u8>),
+) {
     let Some((a, s)) = agent_session(reg, info) else {
         return;
     };
@@ -2169,10 +2682,10 @@ pub fn send_history(
             return;
         }
         if cut {
-            emit(br#"{"t":"cut"}"#.to_vec());
+            emit("cut", br#"{"t":"cut"}"#.to_vec());
         }
         for b in frames {
-            emit(b);
+            emit(&frame_kind(&b), b);
         }
         return;
     }
@@ -2229,11 +2742,20 @@ pub fn send_history(
     };
     crate::yours::mark(&mut evs);
     if cut {
-        emit(br#"{"t":"cut"}"#.to_vec());
+        // A saved count-based transcript can continue directly above
+        // this tail. Starting again at zero would repeat id-less lines.
+        if before.is_zero() && (a.history_window().is_none() || s.transcript.is_empty()) {
+            emit(
+                "cut",
+                tagged("cut", &json!({"cursor": evs.len().to_string()})),
+            );
+        } else {
+            emit("cut", br#"{"t":"cut"}"#.to_vec());
+        }
     }
     for ev in &evs {
         if let Ok(b) = event::marshal(ev) {
-            emit(b.into_bytes());
+            emit(ev.name().unwrap_or_default(), b.into_bytes());
         }
     }
 }

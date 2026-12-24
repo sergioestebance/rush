@@ -100,7 +100,11 @@ pub fn last_turn_from_info(id: &str) -> Time {
         return Time::default();
     };
     // A host that's gone isn't working, whatever it last wrote.
-    let updated = info.updated_at.as_deref().and_then(Time::parse).unwrap_or_default();
+    let updated = info
+        .updated_at
+        .as_deref()
+        .and_then(Time::parse)
+        .unwrap_or_default();
     if !host_alive(info.host_pid, updated.to_ms()) && !info.sleeping {
         info.state = "stopped".into();
     }
@@ -431,9 +435,14 @@ mod tests {
         // host always publishes after it starts (rush_sys::proc::started_after).
         let me = std::process::id();
         let now = Time::now().to_ms();
-        let (updated, idle) = (Time::from_ms(now).format(), Time::from_ms(now - 3_600_000).format());
+        let (updated, idle) = (
+            Time::from_ms(now).format(),
+            Time::from_ms(now - 3_600_000).format(),
+        );
         let info = |state: &str| {
-            format!(r#"{{"hostPid":{me},"state":"{state}","updatedAt":"{updated}","idleSince":"{idle}"}}"#)
+            format!(
+                r#"{{"hostPid":{me},"state":"{state}","updatedAt":"{updated}","idleSince":"{idle}"}}"#
+            )
         };
         std::fs::write(dir.join("info.json"), info("working")).unwrap();
         assert!(last_turn_from_info("s1").is_zero(), "working");

@@ -16,6 +16,12 @@ server in front of those hosts. This is the simpler plan that replaced
 - **`rush serve`** (`internal/remote`) runs on every machine. It listens on
   `127.0.0.1:7878` by default, and only ever runs work on its own machine.
   - `GET /api/sessions` lists sessions, like `rush session list`.
+  - `GET /api/agents` lists installed session agents on the chosen machine,
+    each with its `kind` and `name`. This checks installation only. A session
+    can still require a sign-in or key. `GET /api/agents/{kind}/choices`
+    returns that agent's `models` (each with `id`, `note` and `context` in
+    tokens, zero when unknown) and `efforts` (ids). An unavailable kind
+    answers 404. Neither endpoint returns account details.
   - `POST /api/sessions` starts one, through `rush session start`'s own code.
     On a serve run with programs folders (`--programs`), a start may also
     name MCP servers of the client's own for the agent to run beside rush's,
@@ -29,6 +35,9 @@ server in front of those hosts. This is the simpler plan that replaced
     `--mcp-config` file in the session's scratch folder (mode 0600, gone
     with it), every tool of theirs trusted; Codex as
     `mcp_servers.<name>` at its thread's start.
+    The web form sends `cwd`, `prompt`, `agent`, `model` and `effort`. Blank
+    choices keep the machine's defaults. The model field also accepts a
+    typed id. *Other agent* accepts a kind on a peer without the catalogue.
   - `GET /api/sessions/{id}/events` is a Server-Sent Events stream. A running
     host's lines are decoded and sent as neutral events (`{"t":…,"e":…}`),
     with the host's replay first. A host that isn't running sends its saved
@@ -36,8 +45,8 @@ server in front of those hosts. This is the simpler plan that replaced
     starts with the transcript's newest 10 turns (at most 300 frames and
     1 MiB, a bigger turn its newest part); when there's more, a `cut` frame
     comes first, `{"t":"cut","e":{"before":"<unix ms>.<turns>[.<events>]"}}`.
-    `?full=1` sends all of it (up to 50,000 events), which the bundled web
-    app's *Show earlier* and `rush remote attach` ask for.
+    `?full=1` sends all of it (up to 50,000 events), which
+    `rush remote attach` asks for.
   - `GET /api/sessions/{id}/history?before=<cursor>` takes a `cut`'s cursor
     back: the 10 turns before it, oldest first, then a `cut` with the next
     cursor when there are more, and the response ends. A bad cursor is a
@@ -57,10 +66,25 @@ server in front of those hosts. This is the simpler plan that replaced
     down) aren't carried. A session without subagents replays as before.
     `task_started` says the task that started it in `Parent` when another
     did (left out when none).
-  - `GET /api/sessions/{id}/events/before?cursor=…&limit=…` pages the stream's history
+  - The bundled web app asks for `?resume=1&tail=1` instead, a stream of
+    its own; without `resume=1` the stream is as above. A fresh load shows
+    up to 80 recent messages, sent prompts and turn ends at `ready`. The
+    server keeps the page within 256 KiB unless the newest record alone
+    exceeds it. Pending questions, task state, the latest plan and partial
+    text travel separately. This applies to live hosts and saved
+    transcripts. Older records load on scroll or through *show earlier*.
+    On reconnect, EventSource sends its last checkpoint in `Last-Event-ID`.
+    A match returns `resume` and only the events after that checkpoint,
+    preserving earlier pages and scroll position. A rewritten or shifted
+    prefix returns `restart` for a new snapshot. Reloading the page opens
+    a fresh stream. No transcript is stored in browser storage.
+  - `GET /api/sessions/{id}/events/before?cursor=…&limit=…` pages that history
     back: one page a call, each page's events oldest first (the app sets them
     above the seam it cut at), the answer carrying the next cursor and whether
-    there's more. The first pull has no cursor. A cursor is `<end>-<at>` — two
+    there's more. A `cut` can supply a `replay-<digest>` cursor for earlier
+    records in the replay. The server scans up to that record locally and
+    returns one page, even when no transcript is available. Once the replay
+    runs out the transcript takes over. A byte cursor is `<end>-<at>` — two
     byte lengths into the transcript — while the adapter has a history window
     (Claude Code, Codex); without one it is `<drop>`, a count of the newest
     events to skip, which follows appends but not rewrites: a transcript that
@@ -73,11 +97,12 @@ server in front of those hosts. This is the simpler plan that replaced
     window (the transcript's, else the one its agent runs the model with),
     what it has spent, its models with what each has cost, and its tools by
     count.
-  - `GET /api/sessions/{id}/subagents` lists them as they sit beside the
-    transcript (type, description, model, the call that spawned them, depth,
-    born), each with what it last said, and
-    `GET /api/sessions/{id}/subagents/{sub}/events` pages a subagent's own
-    transcript back like the session's.
+  - `GET /api/sessions/{id}/subagents` returns Claude sidechains, Codex
+    child threads and Rush-hosted children, with model and recent activity.
+    `GET /api/sessions/{id}/subagents/{sub}/events` reads a native child's
+    own transcript, scoped to that parent. Hosted children carry a `hosted`
+    session id and open directly. The Agents tab also shows live subagent
+    tasks while their transcripts are still unavailable.
   - `GET /api/feed` serves rush's shared local board (`rush feed list`)
     whole — threads with their messages, each author backfilled with the
     project its session says when the chirp didn't carry one — and whether
@@ -169,12 +194,10 @@ server in front of those hosts. This is the simpler plan that replaced
   (`ui.Model.Follow`), showing and doing what you ask but leaving switching
   logins, sleep, orphans, tidying and notifications to it; with none, it
   leads, and a rush opened on the Mac later takes over.
-- **Web app** (`internal/remote/web`) is embedded plain HTML and JS, in
-  rush's own look (one monospace face, its colours from `internal/ui/style.go`,
-  dark and light). Its CSS is Tailwind, built from `webstyle/app.css` by
-  `go generate ./internal/remote` (which installs Tailwind 4 in a scratch
-  folder) and committed, so `go install` needs no Node; styles the Tailwind
-  build has no class for are hand-written after it, in its variables. Routes
+- **Web app** (`crates/rush-remote/web`) is plain HTML and JS with a
+  committed stylesheet, embedded by `crates/rush-remote/src/web.rs`.
+  The browser checks in `tools/web-check.cjs` run against fixture data
+  with Chrome and `playwright-core` on Node's module path. Routes
   are the hash alone (`#/`, `#/s/<machine>/<id>`, `#/new`, `#/devices`,
   `#/fleet`); each screen is a scope whose streams and timers end when you
   leave it, and whose late answers are dropped, so nothing draws over the
@@ -183,7 +206,14 @@ server in front of those hosts. This is the simpler plan that replaced
   changes, a keepalive every 15s, and first the browser's own device id); a
   peer without it is polled. It also serves a PWA manifest and a service
   worker.
-  - A conversation pages its history back as you scroll up (the endpoint
+  - On home and fleet, press `/` to find sessions. Words match across
+    name, id, machine, folder, agent, model and activity. Pick a state
+    to narrow the list, or press Escape in search to clear both filters.
+    A matching run stays visible when its parent is filtered out.
+    Click a state heading to fold it until the next search or filter change.
+    The totals above the list include hidden sessions.
+  - A conversation renders streaming text once per animation frame and
+    pages its history back as you scroll up (the endpoint
     above), keeps only a window of it in the DOM, and draws what a turn
     holds as the TUI does: tool calls with their arguments and output,
     files read and edited (a diff), todos, thinking, plans, subagent
