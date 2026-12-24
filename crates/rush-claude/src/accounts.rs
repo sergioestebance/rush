@@ -338,7 +338,13 @@ impl Claude {
             return usage::refresh_usage(path, &h, offline).reading();
         }
         let id = lg.id.clone();
-        usage::refresh_usage_for(path, &lg.usage_key(), offline, move || {
+        let signin = || {
+            rush_state::vault()
+                .get(&lg.id)
+                .map(|c| crate::gateway::sign_in_of(&c))
+                .unwrap_or_default()
+        };
+        usage::refresh_usage_for(path, &lg.usage_key(), offline, signin, move || {
             oauth::renew_kept_on_expiry(&id, || {
                 let cred = rush_state::vault()
                     .get(&id)

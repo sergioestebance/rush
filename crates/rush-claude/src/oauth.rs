@@ -72,6 +72,8 @@ pub enum OauthError {
     /// A saved sign-in that isn't JSON.
     Unreadable,
     Revoked,
+    /// A sign-in kept as one account's that Anthropic says is another's.
+    OtherAccount,
     InUse,
     /// When the usage endpoint says to try again.
     RateLimited(Ms),
@@ -86,6 +88,7 @@ impl std::fmt::Display for OauthError {
             OauthError::NoToken => "its saved sign-in has no token; sign in again",
             OauthError::Unreadable => "its saved sign-in can't be read; sign in again",
             OauthError::Revoked => "sign-in revoked · l signs in again",
+            OauthError::OtherAccount => "rush's sign-in for it is another account's; sign in again",
             OauthError::InUse => "in use by a running Claude Code, which refreshes it itself",
             OauthError::RateLimited(_) => "usage refresh rate-limited",
             OauthError::Other(s) => s,
@@ -94,6 +97,22 @@ impl std::fmt::Display for OauthError {
 }
 
 impl std::error::Error for OauthError {}
+
+impl OauthError {
+    /// Whether it's the sign-in itself that won't do, so it stays that way
+    /// until another is stored: none, unreadable, revoked or another
+    /// account's. Expired isn't: a refresh may put it right.
+    pub fn refuses_sign_in(&self) -> bool {
+        matches!(
+            self,
+            OauthError::NotSignedIn
+                | OauthError::NoToken
+                | OauthError::Unreadable
+                | OauthError::Revoked
+                | OauthError::OtherAccount
+        )
+    }
+}
 
 impl From<io::Error> for OauthError {
     fn from(e: io::Error) -> OauthError {
@@ -271,11 +290,7 @@ pub fn fetch_usage(a: &Account) -> Result<Usage, OauthError> {
 pub fn fetch_usage_as(raw: &[u8], id: &str) -> Result<Usage, OauthError> {
     match owner(raw) {
         Err(e) => return Err(owner_err(e)),
-        Ok(o) if o != id => {
-            return Err(other(
-                "rush's sign-in for it is another account's; sign in again",
-            ));
-        }
+        Ok(o) if o != id => return Err(OauthError::OtherAccount),
         Ok(_) => {}
     }
     let mut u = fetch_usage_with(raw)?;

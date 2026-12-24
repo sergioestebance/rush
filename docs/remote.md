@@ -349,7 +349,10 @@ A login as listed (`L`):
   when none is known.
 - `inUse`: the login new sessions of its provider run on, on this machine.
 - `signedOut`: no sign-in with a refresh token, one Anthropic or OpenAI
-  refused (revoked) this run, or the last reading said it isn't signed in.
+  refused (revoked) this run, or (Claude) the very sign-in held is the one a
+  reading or renewal was refused with (`usage.json`'s `refusedSignIn`, a
+  fingerprint, kept across runs). A refusal of an older sign-in says nothing
+  about one stored since.
 
 A login's sign-in is read where it's freshest: for Claude, `~/.claude`
 when it's signed in as the login, else the login's home folder once it has

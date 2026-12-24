@@ -233,21 +233,17 @@ pub fn usage(id: &str) -> Option<(i64, Ms)> {
         .map(|w| (w.percent.round().clamp(0.0, 100.0) as i64, w.resets_at))
 }
 
-/// Whether account id is signed out: no sign-in that can be used, or the
-/// last reading said it needs signing in again.
+/// Whether account id is signed out: no sign-in that can be used, or one
+/// OpenAI refused (dead). quotas.json isn't asked: a failed reading of the
+/// account's own is kept under its Codex home's key, never under
+/// codex:<id>, and one taken with an older sign-in says nothing about the
+/// one held now.
 pub fn signed_out(id: &str) -> bool {
-    let Some(auth) = credentials(id) else {
-        return true;
-    };
-    if dead(&auth) {
-        return true;
-    }
-    let all = rush_core::usage::load(&rush_state::dir().join("quotas.json"));
-    let p = all
-        .get(&format!("codex:{id}"))
-        .map(|q| q.problem.to_lowercase())
-        .unwrap_or_default();
-    p.contains("not signed in") || p.contains("sign in again") || p.contains("revoked")
+    signed_out_given(credentials(id).as_deref())
+}
+
+fn signed_out_given(auth: Option<&[u8]>) -> bool {
+    auth.is_none_or(dead)
 }
 
 /// Whether a gateway hands out this machine's logins and the Codex home
@@ -456,5 +452,17 @@ mod tests {
         assert!(usable(br#"{"tokens":{"refresh_token":"r"}}"#));
         assert!(usable(br#"{"OPENAI_API_KEY":"sk-fake"}"#));
         assert!(!usable(br#"{"tokens":{}}"#));
+    }
+
+    // A quotas.json entry's problem, whichever sign-in it was read with,
+    // says nothing about the sign-in held now: a usable one reads signed
+    // in, one that can't sign in reads signed out.
+    #[test]
+    fn a_stale_problem_is_not_the_new_sign_in() {
+        assert!(!signed_out_given(Some(
+            br#"{"tokens":{"refresh_token":"new-r"}}"#
+        )));
+        assert!(signed_out_given(Some(br#"{"tokens":{}}"#)));
+        assert!(signed_out_given(None));
     }
 }
