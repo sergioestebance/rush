@@ -206,6 +206,13 @@ server in front of those hosts. This is the simpler plan that replaced
   changes, a keepalive every 15s, and first the browser's own device id); a
   peer without it is polled. It also serves a PWA manifest and a service
   worker.
+  - `GET /api/sessions/stream?changes=1` sends changes only, for a client
+    that keeps its own copy of the list: the first event is the whole list,
+    `{"sessions":[…]}`, as without it; each one after is
+    `{"changed":[…],"removed":["<id>",…]}`, the sessions that differ from
+    what was last sent (whole, in the list's shape) and the ids no longer
+    listed. A client without `changes=1` gets the whole list on every
+    change, as before.
   - On home and fleet, press `/` to find sessions. Words match across
     name, id, machine, folder, agent, model and activity. Pick a state
     to narrow the list, or press Escape in search to clear both filters.

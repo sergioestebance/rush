@@ -133,6 +133,8 @@ impl Server {
     /// browser's stream starts with {"me":ID}, the device it's signed in as.
     pub(crate) fn sessions_stream(&self, r: &Request, cookie: Option<String>) -> Response {
         let me = cookie.and_then(|c| self.devs.web(&c)).map(|d| d.id);
+        // ?changes=1: the whole list once, then only what changed.
+        let changes = r.query_get("changes").as_deref() == Some("1");
         let ctx = r.ctx.clone();
         let mut resp = Response::stream(
             200,
@@ -146,6 +148,8 @@ impl Server {
                 // Reads the folder each second per stream.
                 let mut l = rush_host::Lister::default();
                 let mut last: Vec<u8> = Vec::new();
+                // With changes, each session as last sent, by id.
+                let mut sent: Option<HashMap<String, Vec<u8>>> = None;
                 let mut n = 0u64;
                 loop {
                     let out: Vec<Session> = l
@@ -156,8 +160,15 @@ impl Server {
                             Session { info, alive }
                         })
                         .collect();
-                    let ok = match serde_json::to_vec(&json!({ "sessions": out })) {
-                        Ok(b) if b != last => {
+                    let frame = if changes {
+                        changed_frame(&mut sent, &out)
+                    } else {
+                        serde_json::to_vec(&json!({ "sessions": out }))
+                            .ok()
+                            .filter(|b| *b != last)
+                    };
+                    let ok = match frame {
+                        Some(b) => {
                             n = 0;
                             let ok = sse(w, Some(&b));
                             last = b;
@@ -176,6 +187,31 @@ impl Server {
         sse_headers(&mut resp);
         resp
     }
+}
+
+/// The sessions stream's frame with ?changes=1, None when nothing changed:
+/// the first is the whole list, {"sessions":[…]}; each after it
+/// {"changed":[…],"removed":[ids]}, the sessions not as last sent and the
+/// ids no longer listed. sent holds each session as last sent.
+fn changed_frame(sent: &mut Option<HashMap<String, Vec<u8>>>, out: &[Session]) -> Option<Vec<u8>> {
+    let now: HashMap<String, Vec<u8>> = out
+        .iter()
+        .map(|s| (s.info.id.clone(), serde_json::to_vec(s).unwrap_or_default()))
+        .collect();
+    let Some(was) = sent.replace(now) else {
+        return serde_json::to_vec(&json!({ "sessions": out })).ok();
+    };
+    let now = sent.as_ref()?;
+    let changed: Vec<&Session> = out
+        .iter()
+        .filter(|s| was.get(&s.info.id) != now.get(&s.info.id))
+        .collect();
+    let mut removed: Vec<&String> = was.keys().filter(|id| !now.contains_key(*id)).collect();
+    removed.sort();
+    if changed.is_empty() && removed.is_empty() {
+        return None;
+    }
+    serde_json::to_vec(&json!({ "changed": changed, "removed": removed })).ok()
 }
 
 #[cfg(test)]

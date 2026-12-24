@@ -1241,6 +1241,109 @@ fn the_sessions_stream_starts_with_the_list() {
     assert!(got.contains("\"alive\":false"), "{got}");
 }
 
+/// With ?changes=1 the sessions stream sends the whole list once, then
+/// only the sessions that changed and the ids of those gone.
+#[test]
+fn the_sessions_stream_sends_changes_when_asked() {
+    let _h = home();
+    let s = server(vec![]);
+    let write = |dir: &std::path::Path, id: &str, name: &str| {
+        std::fs::create_dir_all(dir).unwrap();
+        let info = Info {
+            id: id.into(),
+            name: name.into(),
+            state: "idle".into(),
+            updated_at: Time::now(),
+            ..Info::default()
+        };
+        std::fs::write(dir.join("info.json"), serde_json::to_vec(&info).unwrap()).unwrap();
+    };
+    let (a, b) = (rush_host::dir("a5a5a5a5"), rush_host::dir("b5b5b5b5"));
+    write(&a, "a5a5a5a5", "first");
+    write(&b, "b5b5b5b5", "second");
+    // The home is this thread's: the other thread is handed the folders.
+    let later = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(1500));
+        write(&a, "a5a5a5a5", "renamed");
+        std::thread::sleep(Duration::from_millis(2000));
+        std::fs::remove_dir_all(&b).unwrap();
+    });
+    let r = call(
+        &s,
+        "GET",
+        "/api/sessions/stream?changes=1",
+        "",
+        &[("Authorization", &bearer(TOKEN))],
+    );
+    let got = stream(r, 3);
+    later.join().unwrap();
+    let frames: Vec<Value> = got
+        .split("\n\n")
+        .filter_map(|f| f.strip_prefix("data: "))
+        .map(|f| serde_json::from_str(f).unwrap())
+        .collect();
+    assert_eq!(frames.len(), 3, "{got}");
+    let names = |v: &Value| -> Vec<String> {
+        v.as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["name"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let mut all = names(&frames[0]["sessions"]);
+    all.sort();
+    assert_eq!(all, ["first", "second"], "{got}");
+    assert!(frames[1].get("sessions").is_none(), "{got}");
+    assert_eq!(names(&frames[1]["changed"]), ["renamed"], "{got}");
+    assert_eq!(frames[1]["removed"], serde_json::json!([]), "{got}");
+    assert_eq!(frames[2]["changed"], serde_json::json!([]), "{got}");
+    assert_eq!(
+        frames[2]["removed"],
+        serde_json::json!(["b5b5b5b5"]),
+        "{got}"
+    );
+}
+
+/// Without ?changes=1 every change sends the whole list again, as before.
+#[test]
+fn the_sessions_stream_sends_the_whole_list_by_default() {
+    let _h = home();
+    let s = server(vec![]);
+    let a = rush_host::dir("a6a6a6a6");
+    let write = |dir: &std::path::Path, name: &str| {
+        std::fs::create_dir_all(dir).unwrap();
+        let info = Info {
+            id: "a6a6a6a6".into(),
+            name: name.into(),
+            state: "idle".into(),
+            updated_at: Time::now(),
+            ..Info::default()
+        };
+        std::fs::write(dir.join("info.json"), serde_json::to_vec(&info).unwrap()).unwrap();
+    };
+    write(&a, "first");
+    let later = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(1500));
+        write(&a, "renamed");
+    });
+    let r = call(
+        &s,
+        "GET",
+        "/api/sessions/stream",
+        "",
+        &[("Authorization", &bearer(TOKEN))],
+    );
+    let got = stream(r, 2);
+    later.join().unwrap();
+    let frames: Vec<&str> = got
+        .split("\n\n")
+        .filter_map(|f| f.strip_prefix("data: "))
+        .collect();
+    assert_eq!(frames.len(), 2, "{got}");
+    assert!(frames[1].starts_with("{\"sessions\":["), "{got}");
+    assert!(frames[1].contains("\"name\":\"renamed\""), "{got}");
+}
+
 // The fork's server.go:1062 and :910: a session's slash commands reach its
 // stream, live from its host and, for a stopped host, from its saved list.
 #[test]
